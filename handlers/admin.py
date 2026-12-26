@@ -35,19 +35,19 @@ async def render_admin_home(target: CallbackQuery | Message) -> None:
     maint = "🔴 ON" if db.get_setting("maintenance", False) else "🟢 OFF"
     text = (
         f"⚙️ <b>ADMIN PANEL</b>\n{SEP}\n"
-        f"• <b>Total Users:</b> {st['total_users']:,} (Paid: <b>{st['paid_users']:,}</b>)\n"
+        f"• <b>Total Users:</b> {st['total_users']:,} (Verified: <b>{st.get('verified_users', 0):,}</b> | Paid: <b>{st['paid_users']:,}</b>)\n"
         f"• <b>Giveaways:</b> {st['active_gw']} active | {st['ended_gw']} ended\n"
-        f"• <b>Total Votes Cast:</b> {st['total_votes']:,}\n"
+        f"• <b>Valid Votes:</b> {st['total_votes']:,} | <b>Revoked:</b> {st.get('revoked_votes', 0):,}\n"
         f"• <b>Pending Payments:</b> <b>{st['pending_orders']}</b>\n"
         f"• <b>Maintenance Mode:</b> {maint}"
     )
     kb = KB(
         [B(f"💎 Pending Payments ({st['pending_orders']})", "adm:orders", style="success")],
+        [B("🛡 Anti-Fake Security", "adm:antifake", style="success"), B("🔐 Global Force Join", "adm:fjoin", style="primary")],
         [B("👥 Manage Members", "adm:users", style="primary"), B("💰 Plan Prices", "adm:prices", style="primary")],
         [B("💳 UPI & QR", "adm:pay", style="primary"), B("🖼 Welcome Banner", "adm:banner", style="primary")],
-        [B("🔐 Global Force Join", "adm:fjoin", style="primary"), B("📢 Broadcast", "adm:bc", style="primary")],
-        [B("🔗 Updates/Support Links", "adm:links", style="primary"), B(f"🔧 Maint: {maint}", "adm:maint", style="danger")],
-        [B("⬅️ Main Menu", "home:main", style="primary")],
+        [B("🔗 Updates/Support Links", "adm:links", style="primary"), B("📢 Broadcast", "adm:bc", style="primary")],
+        [B(f"🔧 Maint: {maint}", "adm:maint", style="danger"), B("⬅️ Main Menu", "home:main", style="primary")],
     )
     await safe_edit(target, text, kb)
 
@@ -77,6 +77,49 @@ async def cb_maint(cq: CallbackQuery) -> None:
     db.set_setting("maintenance", not cur)
     await cq.answer(f"Maintenance {'ENABLED' if not cur else 'DISABLED'}")
     await render_admin_home(cq)
+
+
+@router.callback_query(F.data == "adm:antifake")
+async def cb_adm_antifake(cq: CallbackQuery) -> None:
+    if not _is_adm(cq):
+        return
+    try:
+        await cq.answer()
+    except Exception:
+        pass
+    req_start = bool(db.get_setting("require_bot_start", True))
+    req_cap = bool(db.get_setting("require_captcha", True))
+    auto_rev = bool(db.get_setting("auto_revoke_on_leave", True))
+    st = db.get_global_stats()
+    text = (
+        f"🛡 <b>ANTI-FAKE VOTE PROTECTION</b>\n{SEP}\n"
+        f"• <b>Channel Join Check:</b> <b>ALWAYS ON (Strict)</b>\n"
+        f"• <b>Require Bot /start:</b> {'ON ✅' if req_start else 'OFF'}\n"
+        f"• <b>1-Tap Human Check:</b> {'ON ✅' if req_cap else 'OFF'}\n"
+        f"• <b>Auto-Revoke on Leave:</b> {'ON ✅' if auto_rev else 'OFF'}\n"
+        f"• <b>Verified Voters:</b> {st.get('verified_users', 0):,} | <b>Revoked Votes:</b> {st.get('revoked_votes', 0):,}\n\n"
+        "<i>Tip: Bot must be Admin in every giveaway channel so live membership checks &amp; auto-revoke work properly.</i>"
+    )
+    kb = KB(
+        [B(f"🤖 Require Bot /start: {'ON' if req_start else 'OFF'}", "adm:af:require_bot_start", style="success" if req_start else "danger")],
+        [B(f"🧩 1-Tap Human Check: {'ON' if req_cap else 'OFF'}", "adm:af:require_captcha", style="success" if req_cap else "danger")],
+        [B(f"🚪 Auto-Revoke Leave: {'ON' if auto_rev else 'OFF'}", "adm:af:auto_revoke_on_leave", style="success" if auto_rev else "danger")],
+        [B("⬅️ Admin Home", "adm:home", style="primary")],
+    )
+    await safe_edit(cq, text, kb)
+
+
+@router.callback_query(F.data.startswith("adm:af:"))
+async def cb_adm_af_toggle(cq: CallbackQuery) -> None:
+    if not _is_adm(cq):
+        return
+    key = cq.data.split(":", 2)[2]
+    if key not in ("require_bot_start", "require_captcha", "auto_revoke_on_leave"):
+        return await cq.answer("Invalid option.", show_alert=True)
+    cur = bool(db.get_setting(key, True))
+    db.set_setting(key, not cur)
+    await cq.answer(f"Updated: {'ON' if not cur else 'OFF'}", show_alert=True)
+    await cb_adm_antifake(cq)
 
 
 # ==================== Pending Membership Approvals ====================

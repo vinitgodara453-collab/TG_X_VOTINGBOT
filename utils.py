@@ -171,8 +171,17 @@ def generate_qr_png(data: str) -> Optional[bytes]:
         return None
 
 
+def _is_active_member(member: Any) -> bool:
+    status = str(getattr(member, "status", "") or "").lower()
+    if status in ("member", "administrator", "creator"):
+        return True
+    if status == "restricted":
+        return bool(getattr(member, "is_member", False))
+    return False
+
+
 async def check_force_join(bot, user_id: int, channels: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Return list of channels the user has NOT joined yet."""
+    """Return list of channels the user has NOT joined yet (global guard)."""
     if db.is_admin(user_id):
         return []
     missing: list[dict[str, Any]] = []
@@ -182,12 +191,40 @@ async def check_force_join(bot, user_id: int, channels: list[dict[str, Any]]) ->
             continue
         try:
             member = await bot.get_chat_member(chat_id, user_id)
-            if member.status in ("left", "kicked"):
+            if not _is_active_member(member):
                 missing.append(ch)
         except Exception:
-            # Skip if bot lost access to verify that specific channel
+            # Global menu guard skips lost-access channels; voting uses verify_membership_strict instead.
             continue
     return missing
+
+
+async def verify_membership_strict(
+    bot,
+    user_id: int,
+    channels: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Strictly verify live membership for voting. Never fails open on API errors.
+    Returns (missing_channels, error_channels).
+    """
+    missing: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for ch in channels:
+        chat_id = ch.get("chat_id")
+        if chat_id is None:
+            continue
+        cid = int(chat_id)
+        if cid in seen:
+            continue
+        seen.add(cid)
+        try:
+            member = await bot.get_chat_member(cid, user_id)
+            if not _is_active_member(member):
+                missing.append(ch)
+        except Exception:
+            errors.append(ch)
+    return missing, errors
 
 
 def welcome_caption(user_id: int, full_name: str) -> str:

@@ -83,7 +83,8 @@ async def cmd_start(msg: Message, command: CommandObject, state: FSMContext) -> 
     u = msg.from_user
     if not u:
         return
-    db.upsert_user(u.id, u.full_name, u.username)
+    is_priv = bool(getattr(getattr(msg, "chat", None), "type", "") == "private")
+    db.upsert_user(u.id, u.full_name, u.username, mark_started=is_priv)
     arg = (command.args or "").strip()
 
     # Handle deep links for giveaway join / voting
@@ -184,8 +185,11 @@ async def cb_help(cq: CallbackQuery) -> None:
         "Tap <b>✦ CREATE GIVEAWAY</b>, enter Title, Prize, Winners count, Auto-End timer, and optional Force-Join channels.\n\n"
         "3️⃣ <b>Bring Candidates</b>\n"
         "Add candidates directly or share your giveaway's <b>Join Link</b> so participants can submit entries themselves.\n\n"
-        "4️⃣ <b>Live Anti-Fake Voting</b>\n"
-        "Each approved candidate gets a channel card with a real-time <b>Vote</b> button. Users must join required channels and can only vote once!\n\n"
+        "4️⃣ <b>Strict Anti-Fake Voting</b>\n"
+        "Every voter must:\n"
+        "• <b>Join</b> the giveaway channel (and required channels)\n"
+        "• <b>Start</b> this bot in DM & pass a 1-tap human check\n"
+        "• <b>Stay joined</b> — leaving the channel auto-removes their vote!\n\n"
         "5️⃣ <b>End & Announce Winners</b>\n"
         "Tap <b>◇ END GIVEAWAY</b> anytime (or let the auto-timer finish it) to post final winners & leaderboard.\n\n"
         "6️⃣ <b>Membership Plans</b>\n"

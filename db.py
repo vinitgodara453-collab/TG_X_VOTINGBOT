@@ -170,6 +170,26 @@ def init_db() -> None:
         )
         c.commit()
 
+        # Safe migrations for existing deployments
+        u_cols = {r[1] for r in c.execute("PRAGMA table_info(users)").fetchall()}
+        if "bot_started" not in u_cols:
+            c.execute("ALTER TABLE users ADD COLUMN bot_started INTEGER DEFAULT 0")
+        if "bot_verified" not in u_cols:
+            c.execute("ALTER TABLE users ADD COLUMN bot_verified INTEGER DEFAULT 0")
+        if "bot_started_at" not in u_cols:
+            c.execute("ALTER TABLE users ADD COLUMN bot_started_at TEXT DEFAULT NULL")
+        if "verified_at" not in u_cols:
+            c.execute("ALTER TABLE users ADD COLUMN verified_at TEXT DEFAULT NULL")
+
+        v_cols = {r[1] for r in c.execute("PRAGMA table_info(votes)").fetchall()}
+        if "status" not in v_cols:
+            c.execute("ALTER TABLE votes ADD COLUMN status TEXT DEFAULT 'valid'")
+        if "revoked_at" not in v_cols:
+            c.execute("ALTER TABLE votes ADD COLUMN revoked_at TEXT DEFAULT NULL")
+        if "revoke_reason" not in v_cols:
+            c.execute("ALTER TABLE votes ADD COLUMN revoke_reason TEXT DEFAULT ''")
+        c.commit()
+
         defaults = {
             "bot_title": BOT_TITLE,
             "powered_by": POWERED_BY,
@@ -181,6 +201,9 @@ def init_db() -> None:
             "banner_file_id": "",
             "force_channels": [],
             "maintenance": False,
+            "require_bot_start": True,
+            "require_captcha": True,
+            "auto_revoke_on_leave": True,
             "plans": DEFAULT_PLANS,
         }
         for k, v in defaults.items():
@@ -247,27 +270,73 @@ def is_admin(user_id: int) -> bool:
 
 # ==================== Users & Membership ====================
 
-def upsert_user(user_id: int, name: str, username: Optional[str]) -> dict[str, Any]:
+def upsert_user(
+    user_id: int,
+    name: str,
+    username: Optional[str],
+    *,
+    mark_started: bool = False,
+) -> dict[str, Any]:
     with _LOCK:
         c = _conn()
         row = c.execute("SELECT * FROM users WHERE user_id = ?", (int(user_id),)).fetchone()
+        now_iso = utcnow_iso()
         if row is None:
             c.execute(
-                "INSERT INTO users (user_id, name, username, plan, created_at) "
-                "VALUES (?, ?, ?, 'free', ?)",
-                (int(user_id), name or "User", username or "", utcnow_iso()),
+                "INSERT INTO users (user_id, name, username, plan, bot_started, bot_started_at, created_at) "
+                "VALUES (?, ?, ?, 'free', ?, ?, ?)",
+                (
+                    int(user_id),
+                    name or "User",
+                    username or "",
+                    1 if mark_started else 0,
+                    now_iso if mark_started else None,
+                    now_iso,
+                ),
             )
             c.commit()
             row = c.execute("SELECT * FROM users WHERE user_id = ?", (int(user_id),)).fetchone()
         else:
-            if (row["name"] != (name or "User")) or (row["username"] != (username or "")):
-                c.execute(
-                    "UPDATE users SET name = ?, username = ? WHERE user_id = ?",
-                    (name or "User", username or "", int(user_id)),
-                )
+            updates = []
+            params: list[Any] = []
+            if row["name"] != (name or "User"):
+                updates.append("name = ?")
+                params.append(name or "User")
+            if row["username"] != (username or ""):
+                updates.append("username = ?")
+                params.append(username or "")
+            if mark_started and not row["bot_started"]:
+                updates.append("bot_started = 1")
+                updates.append("bot_started_at = ?")
+                params.append(now_iso)
+            if updates:
+                params.append(int(user_id))
+                c.execute(f"UPDATE users SET {', '.join(updates)} WHERE user_id = ?", params)
                 c.commit()
                 row = c.execute("SELECT * FROM users WHERE user_id = ?", (int(user_id),)).fetchone()
         return dict(row)
+
+
+def has_started_bot(user_id: int) -> bool:
+    u = get_user(user_id)
+    return bool(u and int(u.get("bot_started") or 0) == 1)
+
+
+def is_user_verified(user_id: int) -> bool:
+    u = get_user(user_id)
+    return bool(u and int(u.get("bot_verified") or 0) == 1)
+
+
+def mark_user_verified(user_id: int) -> None:
+    with _LOCK:
+        c = _conn()
+        now_iso = utcnow_iso()
+        c.execute(
+            "UPDATE users SET bot_started = 1, bot_verified = 1, "
+            "bot_started_at = COALESCE(bot_started_at, ?), verified_at = ? WHERE user_id = ?",
+            (now_iso, now_iso, int(user_id)),
+        )
+        c.commit()
 
 
 def get_user(user_id: int) -> Optional[dict[str, Any]]:
@@ -753,8 +822,8 @@ def cast_vote(
     voter_username: str = "",
     vote_mode: str = "single",
 ) -> tuple[str, int]:
-    """Atomically cast a vote. Returns (status, new_vote_count).
-    status: 'ok' | 'already_voted' | 'invalid'
+    """Atomically cast a verified vote. Re-activates revoked row if voter rejoined.
+    Returns (status, new_vote_count) where status: 'ok' | 'already_voted' | 'invalid'.
     """
     vote_date = "ALL" if vote_mode == "single" else utcnow().strftime("%Y-%m-%d")
     with _LOCK:
@@ -765,10 +834,40 @@ def cast_vote(
         ).fetchone()
         if not cand:
             return "invalid", 0
+        existing = c.execute(
+            "SELECT * FROM votes WHERE giveaway_id = ? AND voter_id = ? AND vote_date = ?",
+            (int(giveaway_id), int(voter_id), vote_date),
+        ).fetchone()
+        if existing is not None:
+            if str(existing["status"] or "valid") == "valid":
+                return "already_voted", int(cand["votes"])
+            # Previously revoked (e.g., left channel earlier) -> restore once they rejoined & re-verified
+            c.execute(
+                "UPDATE votes SET candidate_id = ?, voter_name = ?, voter_username = ?, "
+                "status = 'valid', revoked_at = NULL, revoke_reason = '', created_at = ? "
+                "WHERE id = ?",
+                (
+                    int(candidate_id),
+                    voter_name or "User",
+                    (voter_username or "").lstrip("@"),
+                    utcnow_iso(),
+                    int(existing["id"]),
+                ),
+            )
+            c.execute("UPDATE candidates SET votes = votes + 1 WHERE id = ?", (int(candidate_id),))
+            c.execute(
+                "UPDATE users SET total_votes_cast = total_votes_cast + 1 WHERE user_id = ?",
+                (int(voter_id),),
+            )
+            c.commit()
+            new_cnt = int(
+                c.execute("SELECT votes FROM candidates WHERE id = ?", (int(candidate_id),)).fetchone()["votes"]
+            )
+            return "ok", new_cnt
         try:
             c.execute(
-                "INSERT INTO votes (giveaway_id, candidate_id, voter_id, voter_name, voter_username, vote_date, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO votes (giveaway_id, candidate_id, voter_id, voter_name, voter_username, vote_date, status, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, 'valid', ?)",
                 (
                     int(giveaway_id),
                     int(candidate_id),
@@ -794,11 +893,71 @@ def cast_vote(
             return "already_voted", int(cand["votes"])
 
 
+def revoke_votes_for_channel_leave(channel_id: int, user_id: int) -> list[dict[str, Any]]:
+    """Revoke valid votes by user_id in active giveaways that require channel_id."""
+    cid = int(channel_id)
+    uid = int(user_id)
+    revoked: list[dict[str, Any]] = []
+    with _LOCK:
+        c = _conn()
+        gws = c.execute(
+            "SELECT id, title, channel_id, required_channels_json FROM giveaways WHERE status IN ('active', 'paused')"
+        ).fetchall()
+        global_req = get_setting("force_channels", []) or []
+        global_ids = {int(x["chat_id"]) for x in global_req if x.get("chat_id") is not None}
+
+        affected_gw_ids: dict[int, str] = {}
+        for g in gws:
+            gid = int(g["id"])
+            needed: set[int] = set(global_ids)
+            if g["channel_id"] is not None:
+                needed.add(int(g["channel_id"]))
+            try:
+                for rc in json.loads(g["required_channels_json"] or "[]"):
+                    if rc.get("chat_id") is not None:
+                        needed.add(int(rc["chat_id"]))
+            except Exception:
+                pass
+            if cid in needed:
+                affected_gw_ids[gid] = g["title"]
+
+        if not affected_gw_ids:
+            return []
+
+        now_iso = utcnow_iso()
+        placeholders = ",".join("?" for _ in affected_gw_ids)
+        rows = c.execute(
+            f"SELECT id, giveaway_id, candidate_id FROM votes "
+            f"WHERE voter_id = ? AND status = 'valid' AND giveaway_id IN ({placeholders})",
+            [uid] + list(affected_gw_ids.keys()),
+        ).fetchall()
+        if not rows:
+            return []
+
+        for r in rows:
+            vid, gid, cand_id = int(r["id"]), int(r["giveaway_id"]), int(r["candidate_id"])
+            c.execute(
+                "UPDATE votes SET status = 'revoked', revoked_at = ?, revoke_reason = 'left_channel' WHERE id = ?",
+                (now_iso, vid),
+            )
+            c.execute(
+                "UPDATE candidates SET votes = MAX(0, votes - 1) WHERE id = ?",
+                (cand_id,),
+            )
+            c.execute(
+                "UPDATE users SET total_votes_cast = MAX(0, total_votes_cast - 1) WHERE user_id = ?",
+                (uid,),
+            )
+            revoked.append({"gw_id": gid, "gw_title": affected_gw_ids[gid], "candidate_id": cand_id})
+        c.commit()
+    return revoked
+
+
 def list_votes_for_export(giveaway_id: int) -> list[dict[str, Any]]:
     with _LOCK:
         rows = _conn().execute(
             "SELECT v.id, c.name AS candidate_name, v.voter_id, v.voter_name, v.voter_username, "
-            "v.vote_date, v.created_at "
+            "v.vote_date, COALESCE(v.status, 'valid') AS status, v.created_at "
             "FROM votes v JOIN candidates c ON c.id = v.candidate_id "
             "WHERE v.giveaway_id = ? ORDER BY v.id DESC",
             (int(giveaway_id),),
@@ -809,8 +968,23 @@ def list_votes_for_export(giveaway_id: int) -> list[dict[str, Any]]:
 def total_votes_in_giveaway(giveaway_id: int) -> int:
     with _LOCK:
         row = _conn().execute(
-            "SELECT COUNT(*) AS cnt FROM votes WHERE giveaway_id = ?", (int(giveaway_id),)
+            "SELECT COUNT(*) AS cnt FROM votes WHERE giveaway_id = ? AND COALESCE(status, 'valid') = 'valid'",
+            (int(giveaway_id),),
         ).fetchone()
+        return int(row["cnt"])
+
+
+def count_revoked_votes(giveaway_id: Optional[int] = None) -> int:
+    with _LOCK:
+        if giveaway_id is not None:
+            row = _conn().execute(
+                "SELECT COUNT(*) AS cnt FROM votes WHERE giveaway_id = ? AND status = 'revoked'",
+                (int(giveaway_id),),
+            ).fetchone()
+        else:
+            row = _conn().execute(
+                "SELECT COUNT(*) AS cnt FROM votes WHERE status = 'revoked'"
+            ).fetchone()
         return int(row["cnt"])
 
 
@@ -823,16 +997,20 @@ def get_global_stats() -> dict[str, int]:
         paid_users = int(c.execute("SELECT COUNT(*) FROM users WHERE plan != 'free'").fetchone()[0])
         active_gw = int(c.execute("SELECT COUNT(*) FROM giveaways WHERE status IN ('active', 'paused')").fetchone()[0])
         ended_gw = int(c.execute("SELECT COUNT(*) FROM giveaways WHERE status = 'ended'").fetchone()[0])
-        total_votes = int(c.execute("SELECT COUNT(*) FROM votes").fetchone()[0])
+        total_votes = int(c.execute("SELECT COUNT(*) FROM votes WHERE COALESCE(status, 'valid') = 'valid'").fetchone()[0])
+        revoked_votes = int(c.execute("SELECT COUNT(*) FROM votes WHERE status = 'revoked'").fetchone()[0])
+        verified_users = int(c.execute("SELECT COUNT(*) FROM users WHERE bot_verified = 1").fetchone()[0])
         pending_orders = int(
             c.execute("SELECT COUNT(*) FROM membership_orders WHERE status = 'pending'").fetchone()[0]
         )
         return {
             "total_users": total_users,
             "paid_users": paid_users,
+            "verified_users": verified_users,
             "active_gw": active_gw,
             "ended_gw": ended_gw,
             "total_votes": total_votes,
+            "revoked_votes": revoked_votes,
             "pending_orders": pending_orders,
         }
 

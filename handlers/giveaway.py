@@ -2,6 +2,7 @@
 import asyncio
 import csv
 import io
+import random
 import time
 from typing import Optional
 
@@ -10,7 +11,7 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import BufferedInputFile, CallbackQuery, Message
+from aiogram.types import BufferedInputFile, CallbackQuery, ChatMemberUpdated, Message
 
 import db
 from utils import (
@@ -23,12 +24,29 @@ from utils import (
     fmt_dt,
     parse_duration,
     safe_edit,
+    verify_membership_strict,
 )
 
 router = Router()
 
 # Debounce map for live channel vote button edits to avoid 429 flood waits
 _edit_locks: dict[int, float] = {}
+# Per-user cooldown for vote taps (stops autoclicker spam)
+_VOTE_RL: dict[int, float] = {}
+# Active 1-tap human verification challenges: uid -> {"ans": str, "gw_id": int, "cand_id": int, "exp": float}
+_CAPTCHAS: dict[int, dict] = {}
+# Cached invite links for private giveaway channels: chat_id -> (ts, url)
+_INVITE_CACHE: dict[int, tuple[float, str]] = {}
+# Burst detector: (gw_id, cand_id) -> list[timestamps]
+_BURST_TRACK: dict[tuple[int, int], list[float]] = {}
+_BURST_ALERT_RL: dict[int, float] = {}
+
+_CAPTCHA_CHOICES = [
+    ("🗳", "ballot", "🗳 Ballot Box"),
+    ("🍎", "apple", "🍎 Apple"),
+    ("⚽", "ball", "⚽ Football"),
+    ("🚗", "car", "🚗 Car"),
+]
 
 
 class GWState(StatesGroup):
@@ -237,7 +255,7 @@ async def cb_connect_channel(cq: CallbackQuery, state: Optional[FSMContext] = No
             [
                 B(
                     "➕ Add Bot to Channel ↗",
-                    url=f"https://t.me/{uname}?startchannel=true&admin=post_messages+edit_messages+delete_messages",
+                    url=f"https://t.me/{uname}?startchannel=true&admin=post_messages+edit_messages+delete_messages+invite_users",
                     style="success",
                 )
             ],
@@ -248,7 +266,7 @@ async def cb_connect_channel(cq: CallbackQuery, state: Optional[FSMContext] = No
     await safe_edit(
         cq,
         f"🔗 <b>CONNECTED CHANNELS</b>\n{SEP}\n{body}\n{SEP}\n"
-        "<i>Make sure the bot is Admin in your channel with Post & Edit Messages permission.</i>",
+        "<i>Make sure the bot is Admin with Post, Edit &amp; Invite Users permission so it can verify voters &amp; auto-revoke left members' votes.</i>",
         KB(*rows),
     )
 
@@ -540,8 +558,8 @@ async def cb_create_finish(cq: CallbackQuery, state: FSMContext) -> None:
     req_chs = []
     if data.get("channel_id"):
         url = f"https://t.me/{data['channel_username']}" if data.get("channel_username") else ""
-        if url:
-            req_chs.append({"chat_id": data["channel_id"], "title": data["channel_title"], "url": url})
+        # Always enforce joining the giveaway's own channel (even if private!)
+        req_chs.append({"chat_id": data["channel_id"], "title": data["channel_title"], "url": url})
 
     gw = db.create_giveaway(
         owner_id=cq.from_user.id,
@@ -613,6 +631,7 @@ async def render_gw_panel(target: CallbackQuery | Message, gw_id: int) -> None:
     end_txt = fmt_dt(db.parse_dt(gw["auto_end_at"])) if gw.get("auto_end_at") else "Manual"
     st_badge = {"active": "🟢 ACTIVE", "paused": "⏸ PAUSED", "ended": "🏁 ENDED"}.get(gw["status"], gw["status"])
 
+    revoked_cnt = db.count_revoked_votes(gw_id)
     text = (
         f"🎁 <b>{esc(gw['title'])}</b> ({st_badge})\n{SEP}\n"
         f"🆔 <b>Code:</b> <code>{gw['code']}</code>\n"
@@ -621,7 +640,8 @@ async def render_gw_panel(target: CallbackQuery | Message, gw_id: int) -> None:
         + f"🏆 <b>Winners:</b> {gw['winner_count']} | <b>Mode:</b> {gw['vote_mode'].upper()}\n"
         f"⏳ <b>Auto-End:</b> {end_txt}\n"
         f"👥 <b>Candidates:</b> {len(cands)} | <b>Pending:</b> {len(pending)}\n"
-        f"🗳 <b>Total Votes:</b> <b>{total_v}</b>\n{SEP}\n"
+        f"🗳 <b>Valid Votes:</b> <b>{total_v}</b> | <b>Revoked:</b> {revoked_cnt}\n"
+        f"🛡 <b>Anti-Fake:</b> Strict Join + Bot Start + Human Check\n{SEP}\n"
         f"🔗 <b>Join Link:</b> <code>{join_link}</code>\n"
         f"🗳 <b>Vote Link:</b> <code>{vote_link}</code>"
     )
@@ -1048,10 +1068,116 @@ async def msg_join_photo(msg: Message, state: FSMContext) -> None:
     await _finish_join(msg, state, msg.photo[-1].file_id)
 
 
-async def handle_view_giveaway_deeplink(msg: Message, code: str) -> None:
-    gw = db.get_giveaway_by_code(code)
-    if not gw:
-        return await msg.answer("❌ Giveaway not found.")
+def _collect_vote_channels(gw: dict) -> list[dict]:
+    """Always require the giveaway's own channel + giveaway required_channels + global force_channels."""
+    out: list[dict] = []
+    seen: set[int] = set()
+
+    def _add(ch: dict) -> None:
+        cid = ch.get("chat_id")
+        if cid is None:
+            return
+        icid = int(cid)
+        if icid in seen:
+            return
+        seen.add(icid)
+        out.append(dict(ch))
+
+    if gw.get("channel_id"):
+        uname = (gw.get("channel_username") or "").lstrip("@")
+        _add(
+            {
+                "chat_id": int(gw["channel_id"]),
+                "title": gw.get("channel_title") or "Giveaway Channel",
+                "url": f"https://t.me/{uname}" if uname else "",
+            }
+        )
+    for ch in (gw.get("required_channels") or []):
+        _add(ch)
+    for ch in (db.get_setting("force_channels", []) or []):
+        _add(ch)
+    return out
+
+
+async def _resolve_channel_url(bot, ch: dict) -> str:
+    url = str(ch.get("url") or "").strip()
+    if url:
+        return url
+    cid = ch.get("chat_id")
+    if cid is None:
+        return ""
+    icid = int(cid)
+    now = time.time()
+    cached = _INVITE_CACHE.get(icid)
+    if cached and now - cached[0] < 600.0:
+        return cached[1]
+    resolved = ""
+    try:
+        chat = await bot.get_chat(icid)
+        if getattr(chat, "username", None):
+            resolved = f"https://t.me/{chat.username}"
+        elif getattr(chat, "invite_link", None):
+            resolved = str(chat.invite_link)
+        else:
+            resolved = await bot.export_chat_invite_link(icid)
+    except Exception:
+        resolved = ""
+    if resolved:
+        _INVITE_CACHE[icid] = (now, resolved)
+    return resolved
+
+
+async def _send_human_check(msg: Message, gw: dict, cand: Optional[dict], user_id: int) -> None:
+    target = random.choice(_CAPTCHA_CHOICES)
+    choices = list(_CAPTCHA_CHOICES)
+    random.shuffle(choices)
+    cid = int(cand["id"]) if cand else 0
+    _CAPTCHAS[int(user_id)] = {
+        "ans": target[1],
+        "gw_id": int(gw["id"]),
+        "cand_id": cid,
+        "exp": time.time() + 300.0,
+    }
+    btns = [B(emoji, f"cfv:{gw['id']}:{cid}:{key}", style="primary") for emoji, key, _lbl in choices]
+    await msg.answer(
+        f"🛡 <b>ANTI-FAKE HUMAN VERIFICATION</b>\n{SEP}\n"
+        f"Fake votes rokne ke liye 1-tap verify karo!\n"
+        f"Niche buttons me se <b>{target[2]}</b> par tap karo:",
+        parse_mode="HTML",
+        reply_markup=KB(*chunk(btns, 2)),
+    )
+
+
+async def _send_join_prompt(msg: Message, bot, gw: dict, cand_id: int, missing: list[dict]) -> None:
+    rows = []
+    for ch in missing[:5]:
+        url = await _resolve_channel_url(bot, ch)
+        title = str(ch.get("title") or "Giveaway Channel")[:26]
+        if url:
+            rows.append([B(f"📢 Join {title}", url=url, style="primary")])
+    rows.append([B("✅ Joined — Verify & Vote", f"vchk:{gw['id']}:{cand_id}", style="success")])
+    ch_names = ", ".join(esc(ch.get("title") or "Channel") for ch in missing[:4])
+    await msg.answer(
+        f"🔐 <b>JOIN REQUIRED TO VOTE</b>\n{SEP}\n"
+        f"Vote karne se pehle in channel(s) ko join karna zaroori hai:\n"
+        f"• <b>{ch_names}</b>\n\n"
+        "<i>Join karne ke baad niche <b>✅ Joined — Verify &amp; Vote</b> dabao:</i>",
+        parse_mode="HTML",
+        reply_markup=KB(*rows),
+    )
+
+
+async def _send_candidate_dm_card(msg: Message, gw: dict, cand: dict) -> None:
+    ended = gw["status"] == "ended"
+    cap = _cand_vote_caption(gw, cand, ended=ended)
+    kb = _cand_vote_kb(gw, cand, ended=ended)
+    if cand.get("photo_file_id"):
+        await msg.answer_photo(cand["photo_file_id"], caption=cap, parse_mode="HTML", reply_markup=kb)
+    else:
+        await msg.answer(cap, parse_mode="HTML", reply_markup=kb)
+
+
+async def _send_gw_dm_card(msg: Message, gw: dict) -> None:
     cands = db.list_candidates(gw["id"], status="approved")
     ended = gw["status"] == "ended"
     rows = [
@@ -1066,23 +1192,185 @@ async def handle_view_giveaway_deeplink(msg: Message, code: str) -> None:
     )
 
 
+async def _notify_burst_if_needed(bot, gw: dict, cand: dict) -> None:
+    now = time.time()
+    key = (int(gw["id"]), int(cand["id"]))
+    hist = [t for t in _BURST_TRACK.get(key, []) if now - t <= 15.0]
+    hist.append(now)
+    _BURST_TRACK[key] = hist
+    if len(hist) >= 10 and now - _BURST_ALERT_RL.get(int(gw["id"]), 0.0) >= 120.0:
+        _BURST_ALERT_RL[int(gw["id"])] = now
+        try:
+            await bot.send_message(
+                gw["owner_id"],
+                f"⚠️ <b>Anti-Fake Alert</b>\n"
+                f"Giveaway <b>{esc(gw['title'])}</b> — candidate <b>{esc(cand['name'])}</b> "
+                f"ko 15 sec me <b>{len(hist)}</b> votes aaye.\n"
+                "Sab votes verified + channel-checked hain; suspicious activity ho to pause ya CSV check karein.",
+                parse_mode="HTML",
+                reply_markup=KB([B("◇ Open Giveaway", f"gw:view:{gw['id']}", style="primary")]),
+            )
+        except Exception:
+            pass
+
+
+async def handle_view_giveaway_deeplink(msg: Message, code: str) -> None:
+    gw = db.get_giveaway_by_code(code)
+    if not gw:
+        return await msg.answer("❌ Giveaway not found.")
+    u = msg.from_user
+    if not u or u.is_bot:
+        return
+    if gw["status"] == "active":
+        if bool(db.get_setting("require_captcha", True)) and not db.is_user_verified(u.id):
+            return await _send_human_check(msg, gw, None, u.id)
+        req_chs = _collect_vote_channels(gw)
+        if req_chs:
+            missing, errors = await verify_membership_strict(msg.bot, u.id, req_chs)
+            if errors:
+                ch_names = ", ".join(esc(c.get("title") or "Channel") for c in errors[:3])
+                return await msg.answer(
+                    f"⚠️ <b>Verification Error</b>\nBot <b>{ch_names}</b> me member status check nahi kar paaya. "
+                    "Please giveaway owner se bot ko Admin banane ko kahein.",
+                    parse_mode="HTML",
+                )
+            if missing:
+                return await _send_join_prompt(msg, msg.bot, gw, 0, missing)
+    await _send_gw_dm_card(msg, gw)
+
+
 async def handle_vote_deeplink(msg: Message, code: str, cand_id: int) -> None:
     gw = db.get_giveaway_by_code(code)
     cand = db.get_candidate(cand_id)
     if not gw or not cand or cand["giveaway_id"] != gw["id"]:
         return await msg.answer("❌ Candidate not found.")
-    ended = gw["status"] == "ended"
-    cap = _cand_vote_caption(gw, cand, ended=ended)
-    kb = _cand_vote_kb(gw, cand, ended=ended)
-    if cand.get("photo_file_id"):
-        await msg.answer_photo(cand["photo_file_id"], caption=cap, parse_mode="HTML", reply_markup=kb)
-    else:
-        await msg.answer(cap, parse_mode="HTML", reply_markup=kb)
+    u = msg.from_user
+    if not u or u.is_bot:
+        return
+    if gw["status"] == "active":
+        if bool(db.get_setting("require_captcha", True)) and not db.is_user_verified(u.id):
+            return await _send_human_check(msg, gw, cand, u.id)
+        req_chs = _collect_vote_channels(gw)
+        if req_chs:
+            missing, errors = await verify_membership_strict(msg.bot, u.id, req_chs)
+            if errors:
+                ch_names = ", ".join(esc(c.get("title") or "Channel") for c in errors[:3])
+                return await msg.answer(
+                    f"⚠️ <b>Verification Error</b>\nBot <b>{ch_names}</b> me member status check nahi kar paaya. "
+                    "Please giveaway owner se bot ko Admin banane ko kahein.",
+                    parse_mode="HTML",
+                )
+            if missing:
+                return await _send_join_prompt(msg, msg.bot, gw, cand["id"], missing)
+    await _send_candidate_dm_card(msg, gw, cand)
+
+
+@router.callback_query(F.data.startswith("cfv:"))
+async def cb_captcha_verify(cq: CallbackQuery) -> None:
+    u = cq.from_user
+    if not u or u.is_bot:
+        return
+    parts = cq.data.split(":")
+    if len(parts) < 4:
+        return await cq.answer("Invalid check.", show_alert=True)
+    gw_id, cand_id, picked = int(parts[1]), int(parts[2]), parts[3]
+    ch = _CAPTCHAS.get(u.id)
+    if not ch or time.time() > float(ch.get("exp") or 0):
+        await cq.answer("⏳ Check expired — naya challenge bhej rahe hain.", show_alert=True)
+        gw = db.get_giveaway(gw_id)
+        cand = db.get_candidate(cand_id) if cand_id else None
+        if gw:
+            await _send_human_check(cq.message, gw, cand, u.id)
+        return
+    if picked != ch["ans"]:
+        await cq.answer("❌ Galat button! Dubara try karo.", show_alert=True)
+        gw = db.get_giveaway(gw_id)
+        cand = db.get_candidate(cand_id) if cand_id else None
+        if gw:
+            await _send_human_check(cq.message, gw, cand, u.id)
+        return
+
+    _CAPTCHAS.pop(u.id, None)
+    db.upsert_user(u.id, u.full_name, u.username, mark_started=True)
+    db.mark_user_verified(u.id)
+    await cq.answer("✅ Verified as real human!")
+    try:
+        await cq.message.delete()
+    except Exception:
+        pass
+
+    gw = db.get_giveaway(gw_id)
+    if not gw:
+        return
+    req_chs = _collect_vote_channels(gw)
+    if req_chs:
+        missing, errors = await verify_membership_strict(cq.bot, u.id, req_chs)
+        if errors:
+            ch_names = ", ".join(esc(c.get("title") or "Channel") for c in errors[:3])
+            return await cq.message.answer(
+                f"⚠️ <b>Verification Error</b>\nBot <b>{ch_names}</b> me Admin nahi hai isliye membership verify nahi ho sakti.",
+                parse_mode="HTML",
+            )
+        if missing:
+            return await _send_join_prompt(cq.message, cq.bot, gw, cand_id, missing)
+
+    if cand_id:
+        cand = db.get_candidate(cand_id)
+        if cand and cand["giveaway_id"] == gw_id:
+            return await _send_candidate_dm_card(cq.message, gw, cand)
+    await _send_gw_dm_card(cq.message, gw)
+
+
+@router.callback_query(F.data.startswith("vchk:"))
+async def cb_vote_check_join(cq: CallbackQuery) -> None:
+    u = cq.from_user
+    if not u or u.is_bot:
+        return
+    parts = cq.data.split(":")
+    gw_id, cand_id = int(parts[1]), int(parts[2])
+    gw = db.get_giveaway(gw_id)
+    if not gw:
+        return await cq.answer("❌ Giveaway not found.", show_alert=True)
+    db.upsert_user(u.id, u.full_name, u.username, mark_started=True)
+    if bool(db.get_setting("require_captcha", True)) and not db.is_user_verified(u.id):
+        await cq.answer("🛡 Pehle 1-tap human check complete karo!")
+        cand = db.get_candidate(cand_id) if cand_id else None
+        return await _send_human_check(cq.message, gw, cand, u.id)
+    req_chs = _collect_vote_channels(gw)
+    missing, errors = await verify_membership_strict(cq.bot, u.id, req_chs)
+    if errors:
+        ch_names = ", ".join(c.get("title") or "Channel" for c in errors[:3])
+        return await cq.answer(f"⚠️ Bot {ch_names} me Admin nahi hai — verify nahi ho paaya!", show_alert=True)
+    if missing:
+        ch_names = ", ".join(c.get("title") or "Channel" for c in missing[:3])
+        return await cq.answer(f"❌ Abhi tak {ch_names} join nahi kiya!", show_alert=True)
+
+    await cq.answer("✅ Joined verified!")
+    try:
+        await cq.message.delete()
+    except Exception:
+        pass
+    if cand_id:
+        cand = db.get_candidate(cand_id)
+        if cand and cand["giveaway_id"] == gw_id:
+            return await _send_candidate_dm_card(cq.message, gw, cand)
+    await _send_gw_dm_card(cq.message, gw)
 
 
 @router.callback_query(F.data.startswith("vt:"))
 async def cb_cast_vote(cq: CallbackQuery) -> None:
+    u = cq.from_user
+    if not u or u.is_bot:
+        return
+
+    now = time.time()
+    if now - _VOTE_RL.get(u.id, 0.0) < 2.0:
+        return await cq.answer("⏳ Thoda ruk kar try karo!", show_alert=False)
+    _VOTE_RL[u.id] = now
+
     parts = cq.data.split(":")
+    if len(parts) < 3 or not parts[1].isdigit() or not parts[2].isdigit():
+        return await cq.answer("❌ Invalid vote button.", show_alert=True)
     gw_id, cand_id = int(parts[1]), int(parts[2])
     gw = db.get_giveaway(gw_id)
     if not gw:
@@ -1092,26 +1380,72 @@ async def cb_cast_vote(cq: CallbackQuery) -> None:
     if gw["status"] == "ended":
         return await cq.answer("🏁 This giveaway has ended!", show_alert=True)
 
-    # Ensure voter exists in DB for stats
-    db.upsert_user(cq.from_user.id, cq.from_user.full_name, cq.from_user.username)
+    is_priv_chat = bool(getattr(getattr(cq.message, "chat", None), "type", "") == "private")
+    # Never mark bot_started=True from a channel button click!
+    db.upsert_user(u.id, u.full_name, u.username, mark_started=False)
+    uname = _bot_uname()
 
-    # Anti-fake force-join check on required channels
-    req_chs = gw.get("required_channels") or []
+    # 1) Require voter to START the bot in DM first
+    if bool(db.get_setting("require_bot_start", True)) and not db.has_started_bot(u.id):
+        if uname:
+            try:
+                return await cq.answer(
+                    "⚠️ Vote se pehle bot START karo & verify karo!",
+                    url=f"https://t.me/{uname}?start=vote_{gw['code']}_{cand_id}",
+                )
+            except Exception:
+                pass
+        return await cq.answer(
+            "⚠️ Vote karne ke liye pehle bot ko START karo (/start bhejo DM me)!",
+            show_alert=True,
+        )
+
+    # 2) Require 1-tap human anti-fake verification
+    if bool(db.get_setting("require_captcha", True)) and not db.is_user_verified(u.id):
+        if is_priv_chat and cq.message:
+            await cq.answer("🛡 Fake vote rokne ke liye pehle 1-tap verify karo!")
+            cand_obj = db.get_candidate(cand_id)
+            return await _send_human_check(cq.message, gw, cand_obj, u.id)
+        if uname:
+            try:
+                return await cq.answer(
+                    "🛡 Fake vote rokne ke liye bot me 1-tap verify karo!",
+                    url=f"https://t.me/{uname}?start=vote_{gw['code']}_{cand_id}",
+                )
+            except Exception:
+                pass
+        return await cq.answer(
+            "🛡 Fake vote rokne ke liye pehle bot DM me verify karo!",
+            show_alert=True,
+        )
+
+    # 3) Strict live channel join check (giveaway channel + required + global force-join)
+    req_chs = _collect_vote_channels(gw)
     if req_chs:
-        missing = await check_force_join(cq.bot, cq.from_user.id, req_chs)
+        missing, errors = await verify_membership_strict(cq.bot, u.id, req_chs)
+        if errors:
+            ch_names = ", ".join(m.get("title") or "channel" for m in errors[:3])
+            return await cq.answer(
+                f"⚠️ Verify nahi ho paaya! Bot ko {ch_names} me Admin banao.",
+                show_alert=True,
+            )
         if missing:
             ch_names = ", ".join(m.get("title") or "channel" for m in missing[:3])
+            if is_priv_chat and cq.message:
+                await cq.answer(f"❌ Pehle {ch_names} join karo!", show_alert=False)
+                return await _send_join_prompt(cq.message, cq.bot, gw, cand_id, missing)
             return await cq.answer(
-                f"❌ Please join {ch_names} first to vote!",
+                f"❌ Pehle {ch_names} join karo, fir vote karo!",
                 show_alert=True,
             )
 
+    # 4) Atomic unique vote insert (1 vote per user per giveaway/day)
     status, new_votes = db.cast_vote(
         giveaway_id=gw_id,
         candidate_id=cand_id,
-        voter_id=cq.from_user.id,
-        voter_name=cq.from_user.full_name,
-        voter_username=cq.from_user.username or "",
+        voter_id=u.id,
+        voter_name=u.full_name,
+        voter_username=u.username or "",
         vote_mode=gw.get("vote_mode", "single"),
     )
     cand = db.get_candidate(cand_id)
@@ -1125,8 +1459,44 @@ async def cb_cast_vote(cq: CallbackQuery) -> None:
     if status != "ok" or not cand:
         return await cq.answer("❌ Candidate unavailable.", show_alert=True)
 
-    await cq.answer(f"✅ Vote counted for {cand['name']}! Total: {new_votes}", show_alert=True)
+    await cq.answer(f"✅ Verified vote counted for {cand['name']}! Total: {new_votes}", show_alert=True)
     await refresh_candidate_card(cq.bot, gw, cand)
+    await _notify_burst_if_needed(cq.bot, gw, cand)
+
+
+@router.chat_member()
+async def on_member_update(event: ChatMemberUpdated) -> None:
+    """Automatically revoke a user's active giveaway vote if they leave or are kicked from the channel."""
+    if not bool(db.get_setting("auto_revoke_on_leave", True)):
+        return
+    new_m = event.new_chat_member
+    if not new_m or not new_m.user or new_m.user.is_bot:
+        return
+    status = str(getattr(new_m, "status", "") or "").lower()
+    left = status in ("left", "kicked") or (status == "restricted" and not bool(getattr(new_m, "is_member", False)))
+    if not left:
+        return
+    revoked = db.revoke_votes_for_channel_leave(event.chat.id, new_m.user.id)
+    if not revoked:
+        return
+    seen_gw: set[int] = set()
+    for r in revoked:
+        gw = db.get_giveaway(r["gw_id"])
+        cand = db.get_candidate(r["candidate_id"])
+        if gw and cand:
+            await refresh_candidate_card(event.bot, gw, cand, force=True)
+        seen_gw.add(r["gw_id"])
+    try:
+        titles = ", ".join(esc(r["gw_title"]) for r in revoked[:3])
+        await event.bot.send_message(
+            new_m.user.id,
+            f"⚠️ <b>Vote Removed</b>\n"
+            f"Aapne <b>{esc(event.chat.title or 'channel')}</b> leave kar diya hai, isliye <b>{titles}</b> me aapka vote remove kar diya gaya.\n"
+            "Channel dubara join karke aap phir se vote kar sakte hain.",
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
 
 
 # ==================== Background Auto-End & Expiry Loops ====================

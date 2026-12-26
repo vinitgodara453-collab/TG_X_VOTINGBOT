@@ -21,10 +21,23 @@ class GuardMiddleware(BaseMiddleware):
 
     async def __call__(self, handler, event, data):
         u = getattr(event, "from_user", None)
-        if not u or u.is_bot:
-            return await handler(event, data)
+        if not u:
+            return
+        if u.is_bot:
+            return
 
-        rec = db.upsert_user(u.id, u.full_name, u.username)
+        cb_data = (event.data or "") if isinstance(event, CallbackQuery) else ""
+        is_private = (
+            (isinstance(event, Message) and getattr(getattr(event, "chat", None), "type", "") == "private")
+            or (
+                isinstance(event, CallbackQuery)
+                and getattr(getattr(event, "message", None), "chat", None) is not None
+                and event.message.chat.type == "private"
+            )
+        )
+        # Only count the user as having started the bot when they actually interact in private DM
+        mark_started = bool(is_private and isinstance(event, Message))
+        rec = db.upsert_user(u.id, u.full_name, u.username, mark_started=mark_started)
         is_adm = db.is_admin(u.id)
 
         if rec.get("is_banned") and not is_adm:
@@ -41,10 +54,15 @@ class GuardMiddleware(BaseMiddleware):
                 await event.answer("🔧 Bot is under maintenance. Please check back soon.")
             return
 
-        # Allow voting callbacks and verification button directly
-        if isinstance(event, CallbackQuery) and event.data in ("verify_global_join",):
+        # Allow voting & anti-fake verification callbacks directly to their strict handlers
+        if isinstance(event, CallbackQuery) and (
+            cb_data in ("verify_global_join",)
+            or cb_data.startswith(("vt:", "cfv:", "vchk:"))
+        ):
             return await handler(event, data)
-        if isinstance(event, CallbackQuery) and (event.data or "").startswith("vt:"):
+
+        # Allow deep-link /start vote_ / gw_ / join_ through so voter sees the guided checklist
+        if isinstance(event, Message) and (event.text or "").startswith("/start "):
             return await handler(event, data)
 
         force_chs = db.get_setting("force_channels", []) or []
@@ -108,7 +126,7 @@ async def main() -> None:
         me = await bot.get_me()
         home.set_bot_username(me.username or "")
         print(f"[voting_bot] @{me.username} is LIVE! Admins: {ADMIN_IDS}")
-        await dp.start_polling(bot)
+        await dp.start_polling(bot, allowed_updates=["message", "callback_query", "chat_member"])
     finally:
         for t in bg_tasks:
             t.cancel()
