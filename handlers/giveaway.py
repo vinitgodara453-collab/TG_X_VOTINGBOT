@@ -75,18 +75,69 @@ def _bot_uname() -> str:
     return get_bot_username()
 
 
+def _cand_entry_no(gw_id: int, cand_id: int) -> int:
+    cands = sorted(db.list_candidates(gw_id, status="approved"), key=lambda x: int(x["id"]))
+    for idx, c in enumerate(cands, start=1):
+        if int(c["id"]) == int(cand_id):
+            return idx
+    return max(1, len(cands))
+
+
+def _post_link_for(chat_id: Optional[int], channel_username: str, msg_id: Optional[int]) -> str:
+    if not chat_id or not msg_id:
+        return ""
+    uname = (channel_username or "").lstrip("@")
+    if uname:
+        return f"https://t.me/{uname}/{int(msg_id)}"
+    s = str(int(chat_id))
+    if s.startswith("-100"):
+        return f"https://t.me/c/{s[4:]}/{int(msg_id)}"
+    return ""
+
+
+async def fetch_channel_banner_bytes(bot, chat_id: Optional[int]) -> Optional[bytes]:
+    """Download the giveaway channel / group's profile photo as JPEG bytes for automatic banner use."""
+    if not chat_id:
+        return None
+    try:
+        chat = await bot.get_chat(int(chat_id))
+        photo = getattr(chat, "photo", None)
+        big_id = getattr(photo, "big_file_id", None) if photo else None
+        if not big_id:
+            return None
+        f = await bot.get_file(big_id)
+        if not getattr(f, "file_path", None):
+            return None
+        buf = io.BytesIO()
+        await bot.download_file(f.file_path, destination=buf)
+        raw = buf.getvalue()
+        return raw if raw else None
+    except Exception as e:
+        print(f"[banner] auto GC photo fetch skipped for {chat_id}: {e}")
+        return None
+
+
 def _cand_vote_caption(gw: dict, cand: dict, ended: bool = False) -> str:
-    uname_part = f" (@{esc(cand['username'])})" if cand.get("username") else ""
-    bio_line = f"\n💬 <i>{esc(cand['bio'])}</i>" if cand.get("bio") else ""
-    status_line = f"\n🏁 <b>VOTING ENDED</b>" if ended else ""
-    prize_line = f"\n🎁 <b>Prize:</b> {esc(gw['prize'])}" if gw.get("prize") else ""
+    entry_no = _cand_entry_no(gw["id"], cand["id"])
+    uname = (cand.get("username") or "").lstrip("@")
+    name_html = f"<a href='tg://user?id={int(cand['user_id'])}'>{esc(cand['name'])}</a>" if cand.get("user_id") else f"<b>{esc(cand['name'])}</b>"
+    uname_part = f" (@{esc(uname)})" if uname else ""
+    bio_line = f"\n💬 <b>Bio:</b> <i>{esc(cand['bio'])}</i>" if cand.get("bio") else ""
+    ch_line = f"\n📢 <b>Channel:</b> {esc(gw['channel_title'])}" if gw.get("channel_title") else ""
+    prize_line = f"\n🎁 <b>Prize:</b> <b>{esc(gw['prize'])}</b>" if gw.get("prize") else ""
+    status_line = "\n🏁 <b>STATUS: VOTING ENDED</b>" if ended else "\n🟢 <b>STATUS: LIVE VOTING</b>"
     powered = esc(db.get_setting("powered_by", "RVN"))
     return (
-        f"🗳 <b>{esc(gw['title'])}</b>\n{SEP}\n"
-        f"👤 <b>Candidate:</b> <b>{esc(cand['name'])}</b>{uname_part}"
-        f"{bio_line}{prize_line}{status_line}\n"
-        f"📊 <b>Votes:</b> <b>{int(cand['votes'])}</b>\n{SEP}\n"
-        f"<i>Tap the button below to cast your vote!</i>\n"
+        f"╔══════════════════════╗\n"
+        f"   🗳 <b>{esc(gw['title'].upper())}</b>\n"
+        f"╚══════════════════════╝\n\n"
+        f"✨ <b>PARTICIPANT #{entry_no}</b>\n"
+        f"👤 <b>Name:</b> {name_html}{uname_part}"
+        f"{bio_line}{ch_line}{prize_line}{status_line}\n"
+        f"{SEP}\n"
+        f"📊 <b>TOTAL VOTES:</b> <b>{int(cand['votes'])}</b>\n"
+        f"{SEP}\n"
+        f"<i>⚠️ Vote karne ke liye channel join + bot start zaroori hai!</i>\n"
         f"⚡ <b>POWERED BY {powered}</b>"
     )
 
@@ -96,39 +147,111 @@ def _cand_vote_kb(gw: dict, cand: dict, ended: bool = False) -> object:
     if ended:
         return KB([B(f"🏁 ENDED · {votes} Votes", "noop", style="danger")])
     uname = _bot_uname()
+    short_name = str(cand["name"] or "Candidate")[:14]
+    rows = [[B(f"⚡ Vote for {short_name} ({votes})", f"vt:{gw['id']}:{cand['id']}", style="success")]]
+    action_row = []
     if uname:
         from urllib.parse import quote
 
         share_text = quote(f"Vote for {cand['name']} in {gw['title']}!")
         target_link = quote(f"https://t.me/{uname}?start=vote_{gw['code']}_{cand['id']}", safe="")
         share_url = f"https://t.me/share/url?url={target_link}&text={share_text}"
-    else:
-        share_url = None
-    rows = [[B(f"🗳 Vote ({votes})", f"vt:{gw['id']}:{cand['id']}", style="success")]]
-    if share_url:
-        rows.append([B("🔗 Share Vote Link", url=share_url, style="primary")])
+        action_row.append(B("📤 Share Vote", url=share_url, style="primary"))
+        if gw.get("allow_self_join", 1):
+            action_row.append(B("🎀 Join Giveaway", url=f"https://t.me/{uname}?start=join_{gw['code']}", style="primary"))
+    if action_row:
+        rows.append(action_row)
     return KB(*rows)
 
 
-async def publish_candidate_card(bot, gw: dict, cand: dict) -> bool:
-    """Publish a live voting card for an approved candidate in the connected channel."""
+def _gw_promo_caption(gw: dict) -> str:
+    prize_line = f"\n🎁 <b>Prize:</b> <b>{esc(gw['prize'])}</b>" if gw.get("prize") else ""
+    end_txt = fmt_dt(db.parse_dt(gw["auto_end_at"])) if gw.get("auto_end_at") else "Manual"
+    ch_line = f"\n📢 <b>Channel:</b> {esc(gw['channel_title'])}" if gw.get("channel_title") else ""
+    powered = esc(db.get_setting("powered_by", "RVN"))
+    return (
+        f"╔══════════════════════╗\n"
+        f"   🎉 <b>{esc(gw['title'].upper())}</b>\n"
+        f"╚══════════════════════╝\n\n"
+        f"🚀 <b>GIVEAWAY VOTING IS LIVE!</b>"
+        f"{ch_line}{prize_line}\n"
+        f"🏆 <b>Winners:</b> {gw['winner_count']} | ⏳ <b>Ends:</b> {end_txt}\n"
+        f"{SEP}\n"
+        f"1️⃣ Channel join karo\n"
+        f"2️⃣ Niche <b>🎀 Participate Now</b> dabao\n"
+        f"3️⃣ Apna name bhejo &amp; vote card auto-post hoga!\n"
+        f"{SEP}\n"
+        f"⚡ <b>POWERED BY {powered}</b>"
+    )
+
+
+def _gw_promo_kb(gw: dict) -> object:
+    uname = _bot_uname()
+    rows = []
+    if uname:
+        rows.append([B("🎀 Participate / Enter Now", url=f"https://t.me/{uname}?start=join_{gw['code']}", style="success")])
+        rows.append([B("📊 View Leaderboard", url=f"https://t.me/{uname}?start=gw_{gw['code']}", style="primary")])
+    else:
+        rows.append([B("📊 Live Leaderboard", f"gw:lb:{gw['id']}", style="primary")])
+    return KB(*rows)
+
+
+async def _send_with_gw_banner(bot, chat_id: int, gw: dict, caption: str, kb: object, photo_override: str = "") -> Optional[Message]:
+    """Send a photo card using candidate photo > cached banner > auto-fetched GC profile photo > text fallback."""
+    if photo_override:
+        return await bot.send_photo(chat_id, photo_override, caption=caption, parse_mode="HTML", reply_markup=kb)
+
+    cached_banner = str(gw.get("banner_file_id") or "").strip()
+    if cached_banner:
+        try:
+            return await bot.send_photo(chat_id, cached_banner, caption=caption, parse_mode="HTML", reply_markup=kb)
+        except Exception:
+            # Cached file_id may have expired or been cleared -> re-fetch GC profile photo
+            pass
+
+    raw = await fetch_channel_banner_bytes(bot, gw.get("channel_id") or chat_id)
+    if raw:
+        sent = await bot.send_photo(
+            chat_id,
+            BufferedInputFile(raw, filename="gc_banner.jpg"),
+            caption=caption,
+            parse_mode="HTML",
+            reply_markup=kb,
+        )
+        try:
+            if getattr(sent, "photo", None):
+                fid = sent.photo[-1].file_id
+                db.update_giveaway(gw["id"], banner_file_id=fid)
+                gw["banner_file_id"] = fid
+        except Exception:
+            pass
+        return sent
+
+    return await bot.send_message(chat_id, caption, parse_mode="HTML", reply_markup=kb, disable_web_page_preview=True)
+
+
+async def publish_candidate_card(bot, gw: dict, cand: dict) -> Optional[Message]:
+    """Publish a LvVotingBot-style live voting card (with auto GC profile photo banner) in the connected channel."""
     chat_id = gw.get("channel_id")
     if not chat_id:
-        return False
+        return None
     caption = _cand_vote_caption(gw, cand, ended=(gw["status"] == "ended"))
     kb = _cand_vote_kb(gw, cand, ended=(gw["status"] == "ended"))
     try:
-        if cand.get("photo_file_id"):
-            sent = await bot.send_photo(chat_id, cand["photo_file_id"], caption=caption, parse_mode="HTML", reply_markup=kb)
-        elif gw.get("banner_file_id"):
-            sent = await bot.send_photo(chat_id, gw["banner_file_id"], caption=caption, parse_mode="HTML", reply_markup=kb)
-        else:
-            sent = await bot.send_message(chat_id, caption, parse_mode="HTML", reply_markup=kb)
-        db.update_candidate(cand["id"], post_chat_id=chat_id, post_message_id=sent.message_id)
-        return True
+        sent = await _send_with_gw_banner(
+            bot,
+            int(chat_id),
+            gw,
+            caption,
+            kb,
+            photo_override=str(cand.get("photo_file_id") or "").strip(),
+        )
+        if sent:
+            db.update_candidate(cand["id"], post_chat_id=chat_id, post_message_id=sent.message_id)
+        return sent
     except Exception as e:
         print(f"[vote] failed to post candidate {cand['id']} to {chat_id}: {e}")
-        return False
+        return None
 
 
 async def refresh_candidate_card(bot, gw: dict, cand: dict, force: bool = False) -> None:
@@ -144,7 +267,7 @@ async def refresh_candidate_card(bot, gw: dict, cand: dict, force: bool = False)
     caption = _cand_vote_caption(gw, cand, ended=ended)
     kb = _cand_vote_kb(gw, cand, ended=ended)
     try:
-        if cand.get("photo_file_id") or gw.get("banner_file_id"):
+        try:
             await bot.edit_message_caption(
                 chat_id=chat_id,
                 message_id=msg_id,
@@ -152,14 +275,21 @@ async def refresh_candidate_card(bot, gw: dict, cand: dict, force: bool = False)
                 parse_mode="HTML",
                 reply_markup=kb,
             )
-        else:
-            await bot.edit_message_text(
-                text=caption,
-                chat_id=chat_id,
-                message_id=msg_id,
-                parse_mode="HTML",
-                reply_markup=kb,
-            )
+            return
+        except TelegramBadRequest as e:
+            err = str(e).lower()
+            if "message is not modified" in err:
+                return
+            if "no caption" not in err and "not a media" not in err and "no text" not in err:
+                print(f"[vote] edit warning: {e}")
+                return
+        await bot.edit_message_text(
+            text=caption,
+            chat_id=chat_id,
+            message_id=msg_id,
+            parse_mode="HTML",
+            reply_markup=kb,
+        )
     except TelegramBadRequest as e:
         if "message is not modified" not in str(e).lower():
             print(f"[vote] edit warning: {e}")
@@ -572,7 +702,7 @@ async def cb_create_finish(cq: CallbackQuery, state: FSMContext) -> None:
         required_channels=req_chs,
         winner_count=data.get("winner_count", 1),
         allow_self_join=True,
-        auto_approve=False,
+        auto_approve=True,
         vote_mode=vmode,
         auto_end_at=data.get("auto_end_at"),
     )
@@ -632,12 +762,16 @@ async def render_gw_panel(target: CallbackQuery | Message, gw_id: int) -> None:
     st_badge = {"active": "🟢 ACTIVE", "paused": "⏸ PAUSED", "ended": "🏁 ENDED"}.get(gw["status"], gw["status"])
 
     revoked_cnt = db.count_revoked_votes(gw_id)
+    auto_ap = bool(gw.get("auto_approve", 0))
+    banner_status = "Custom / GC Auto ✅" if gw.get("banner_file_id") else "Auto GC Photo on post 🖼"
     text = (
         f"🎁 <b>{esc(gw['title'])}</b> ({st_badge})\n{SEP}\n"
         f"🆔 <b>Code:</b> <code>{gw['code']}</code>\n"
         f"📢 <b>Channel:</b> {esc(gw['channel_title'] or 'Link-Only')}\n"
         + (f"🎁 <b>Prize:</b> {esc(gw['prize'])}\n" if gw.get("prize") else "")
         + f"🏆 <b>Winners:</b> {gw['winner_count']} | <b>Mode:</b> {gw['vote_mode'].upper()}\n"
+        f"⚡ <b>Auto-Approve Entry:</b> {'ON ✅' if auto_ap else 'OFF (Manual)'}\n"
+        f"🖼 <b>Banner:</b> {banner_status}\n"
         f"⏳ <b>Auto-End:</b> {end_txt}\n"
         f"👥 <b>Candidates:</b> {len(cands)} | <b>Pending:</b> {len(pending)}\n"
         f"🗳 <b>Valid Votes:</b> <b>{total_v}</b> | <b>Revoked:</b> {revoked_cnt}\n"
@@ -648,6 +782,7 @@ async def render_gw_panel(target: CallbackQuery | Message, gw_id: int) -> None:
     rows = []
     if gw["status"] != "ended":
         rows.append([B("➕ Add Candidate", f"gw:addc:{gw_id}", style="success"), B(f"⏳ Pending ({len(pending)})", f"gw:pend:{gw_id}", style="primary")])
+        rows.append([B(f"⚡ Auto-Approve: {'ON' if auto_ap else 'OFF'}", f"gw:autoap:{gw_id}", style="success" if auto_ap else "danger")])
         pause_btn = (
             B("⏸ Pause", f"gw:pause:{gw_id}", style="primary")
             if gw["status"] == "active"
@@ -659,9 +794,51 @@ async def render_gw_panel(target: CallbackQuery | Message, gw_id: int) -> None:
         rows.append([B("📊 Final Leaderboard", f"gw:lb:{gw_id}", style="primary")])
     rows.append([B(f"👥 Manage Candidates ({len(cands)})", f"gw:cands:{gw_id}", style="primary"), B("📥 Export CSV", f"gw:csv:{gw_id}", style="primary")])
     if gw.get("channel_id"):
-        rows.append([B("📢 Post Leaderboard to Channel", f"gw:postlb:{gw_id}", style="success")])
+        rows.append([B("📣 Post Entry Banner", f"gw:postpromo:{gw_id}", style="success"), B("🔄 Sync GC Photo", f"gw:syncbg:{gw_id}", style="primary")])
+        rows.append([B("📢 Post Leaderboard to Channel", f"gw:postlb:{gw_id}", style="primary")])
     rows.append([B("⬅️ My Giveaways", "gw:list:0", style="primary"), B("🏠 Menu", "home:main", style="primary")])
     await safe_edit(target, text, KB(*rows))
+
+
+@router.callback_query(F.data.startswith("gw:autoap:"))
+async def cb_gw_auto_approve(cq: CallbackQuery) -> None:
+    gw_id = int(cq.data.split(":", 2)[2])
+    gw = db.get_giveaway(gw_id)
+    if not gw or (gw["owner_id"] != cq.from_user.id and not db.is_admin(cq.from_user.id)):
+        return await cq.answer("Not authorized.", show_alert=True)
+    new_val = 0 if gw.get("auto_approve", 0) else 1
+    db.update_giveaway(gw_id, auto_approve=new_val)
+    await cq.answer(f"Auto-Approve Entry: {'ON ✅ (instant channel post)' if new_val else 'OFF (manual approval)'}", show_alert=True)
+    await render_gw_panel(cq, gw_id)
+
+
+@router.callback_query(F.data.startswith("gw:syncbg:"))
+async def cb_gw_sync_gc_photo(cq: CallbackQuery) -> None:
+    gw_id = int(cq.data.split(":", 2)[2])
+    gw = db.get_giveaway(gw_id)
+    if not gw or (gw["owner_id"] != cq.from_user.id and not db.is_admin(cq.from_user.id)):
+        return await cq.answer("Not authorized.", show_alert=True)
+    if not gw.get("channel_id"):
+        return await cq.answer("No channel connected.", show_alert=True)
+    db.update_giveaway(gw_id, banner_file_id="")
+    await cq.answer("🔄 GC profile photo reset! Agle post par latest photo auto-banner ban jayega.", show_alert=True)
+    await render_gw_panel(cq, gw_id)
+
+
+@router.callback_query(F.data.startswith("gw:postpromo:"))
+async def cb_gw_post_promo(cq: CallbackQuery) -> None:
+    gw_id = int(cq.data.split(":", 2)[2])
+    gw = db.get_giveaway(gw_id)
+    if not gw or (gw["owner_id"] != cq.from_user.id and not db.is_admin(cq.from_user.id)):
+        return await cq.answer("Not authorized.", show_alert=True)
+    if not gw.get("channel_id"):
+        return await cq.answer("No channel connected.", show_alert=True)
+    await cq.answer("⏳ Posting entry banner...")
+    try:
+        await _send_with_gw_banner(cq.bot, int(gw["channel_id"]), gw, _gw_promo_caption(gw), _gw_promo_kb(gw))
+        await cq.message.answer("✅ Stylish giveaway entry banner channel me post ho gaya!")
+    except Exception as e:
+        await cq.message.answer(f"❌ Failed to post entry banner: <code>{esc(e)}</code>", parse_mode="HTML")
 
 
 @router.callback_query(F.data.startswith("gw:view:"))
@@ -985,31 +1162,142 @@ async def cb_cand_delete(cq: CallbackQuery) -> None:
 
 # ==================== Deep Links & Live Voting ====================
 
+async def _start_join_name_step(target: Message | CallbackQuery, state: FSMContext, gw: dict, user) -> None:
+    await state.set_state(GWState.join_name)
+    await state.set_data({"gw_id": gw["id"]})
+    tg_name = (user.full_name or "Participant").strip()[:60]
+    text = (
+        f"🎀 <b>JOIN GIVEAWAY: {esc(gw['title'])}</b>\n{SEP}\n"
+        f"📢 <b>Channel Verified:</b> {esc(gw['channel_title'] or 'OK')} ✅\n\n"
+        "Apna <b>Display Name</b> send karo, ya niche 1-tap button dabao:"
+    )
+    kb = KB(
+        [B(f"👤 Use My Name: {tg_name[:22]}", "gw:join_usename", style="success")],
+        [B("❌ Cancel", "home:main", style="danger")],
+    )
+    if isinstance(target, CallbackQuery):
+        await safe_edit(target, text, kb)
+    else:
+        await target.answer(text, parse_mode="HTML", reply_markup=kb)
+
+
+async def _send_entry_join_prompt(target: Message | CallbackQuery, bot, gw: dict, missing: list[dict]) -> None:
+    rows = []
+    for ch in missing[:5]:
+        url = await _resolve_channel_url(bot, ch)
+        title = str(ch.get("title") or "Giveaway Channel")[:26]
+        if url:
+            rows.append([B(f"📢 Join {title}", url=url, style="primary")])
+    rows.append([B("✅ Joined — Continue Entry", f"jchk:{gw['id']}", style="success")])
+    ch_names = ", ".join(esc(ch.get("title") or "Channel") for ch in missing[:4])
+    text = (
+        f"🔐 <b>JOIN CHANNEL FIRST</b>\n{SEP}\n"
+        f"Giveaway <b>{esc(gw['title'])}</b> me enter karne ke liye pehle in channel(s) ko join karo:\n"
+        f"• <b>{ch_names}</b>\n\n"
+        "<i>Join karne ke baad niche <b>✅ Joined — Continue Entry</b> dabao:</i>"
+    )
+    if isinstance(target, CallbackQuery):
+        await safe_edit(target, text, KB(*rows))
+    else:
+        await target.answer(text, parse_mode="HTML", reply_markup=KB(*rows))
+
+
 async def handle_join_deeplink(msg: Message, state: FSMContext, code: str) -> None:
     gw = db.get_giveaway_by_code(code)
     if not gw or gw["status"] != "active":
         return await msg.answer("❌ This giveaway is closed or does not exist.")
-    existing = db.find_candidate_by_user(gw["id"], msg.from_user.id)
+    u = msg.from_user
+    if not u or u.is_bot:
+        return
+    existing = db.find_candidate_by_user(gw["id"], u.id)
     if existing:
-        return await msg.answer(f"ℹ️ You already applied to <b>{esc(gw['title'])}</b> (Status: <b>{existing['status'].upper()}</b>).", parse_mode="HTML")
+        post_url = _post_link_for(existing.get("post_chat_id"), gw.get("channel_username") or "", existing.get("post_message_id"))
+        kb_rows = []
+        if post_url:
+            kb_rows.append([B("👀 View My Vote Card", url=post_url, style="primary")])
+        kb_rows.append([B("🏠 Main Menu", "home:main", style="primary")])
+        return await msg.answer(
+            f"ℹ️ You already entered <b>{esc(gw['title'])}</b> (Status: <b>{existing['status'].upper()}</b>).",
+            parse_mode="HTML",
+            reply_markup=KB(*kb_rows),
+        )
     _, plan, _ = db.get_user_effective_plan(gw["owner_id"])
     if db.count_candidates(gw["id"]) >= int(plan["max_candidates"]):
         return await msg.answer("📭 This giveaway has reached its maximum candidate slots.")
-    await state.set_state(GWState.join_name)
-    await state.set_data({"gw_id": gw["id"]})
-    await msg.answer(
-        f"🎀 <b>JOIN GIVEAWAY: {esc(gw['title'])}</b>\n{SEP}\n"
-        "Send your <b>Display Name</b> to participate:",
-        parse_mode="HTML",
-        reply_markup=KB([B("❌ Cancel", "home:main", style="danger")]),
-    )
+
+    # Require live channel membership before entering the giveaway
+    req_chs = _collect_vote_channels(gw)
+    if req_chs:
+        missing, errors = await verify_membership_strict(msg.bot, u.id, req_chs)
+        if errors:
+            ch_names = ", ".join(esc(c.get("title") or "Channel") for c in errors[:3])
+            return await msg.answer(
+                f"⚠️ <b>Verification Error</b>\nBot <b>{ch_names}</b> me Admin nahi hai isliye membership verify nahi ho sakti.",
+                parse_mode="HTML",
+            )
+        if missing:
+            return await _send_entry_join_prompt(msg, msg.bot, gw, missing)
+
+    await _start_join_name_step(msg, state, gw, u)
+
+
+@router.callback_query(F.data.startswith("jchk:"))
+async def cb_join_check_channel(cq: CallbackQuery, state: FSMContext) -> None:
+    u = cq.from_user
+    if not u or u.is_bot:
+        return
+    gw_id = int(cq.data.split(":", 2)[1])
+    gw = db.get_giveaway(gw_id)
+    if not gw or gw["status"] != "active":
+        return await cq.answer("❌ Giveaway closed.", show_alert=True)
+    req_chs = _collect_vote_channels(gw)
+    missing, errors = await verify_membership_strict(cq.bot, u.id, req_chs)
+    if errors:
+        ch_names = ", ".join(c.get("title") or "Channel" for c in errors[:3])
+        return await cq.answer(f"⚠️ Bot {ch_names} me Admin nahi hai!", show_alert=True)
+    if missing:
+        ch_names = ", ".join(c.get("title") or "Channel" for c in missing[:3])
+        return await cq.answer(f"❌ Pehle {ch_names} join karo!", show_alert=True)
+    existing = db.find_candidate_by_user(gw["id"], u.id)
+    if existing:
+        return await cq.answer(f"Already entered ({existing['status'].upper()})!", show_alert=True)
+    await cq.answer("✅ Channel verified!")
+    await _start_join_name_step(cq, state, gw, u)
+
+
+async def _ask_join_bio(target: Message | CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(GWState.join_bio)
+    text = "💬 Short <b>Bio / Tagline</b> send karo (ya Skip dabao):"
+    kb = KB([B("⏭ Skip Bio", "gw:join_skipbio", style="primary")], [B("❌ Cancel", "home:main", style="danger")])
+    if isinstance(target, CallbackQuery):
+        await safe_edit(target, text, kb)
+    else:
+        await target.answer(text, parse_mode="HTML", reply_markup=kb)
+
+
+@router.callback_query(StateFilter(GWState.join_name), F.data == "gw:join_usename")
+async def cb_join_use_tg_name(cq: CallbackQuery, state: FSMContext) -> None:
+    await cq.answer()
+    await state.update_data(join_name=(cq.from_user.full_name or "Participant").strip()[:60])
+    await _ask_join_bio(cq, state)
 
 
 @router.message(StateFilter(GWState.join_name), F.text, ~F.text.startswith("/"))
 async def msg_join_name(msg: Message, state: FSMContext) -> None:
     await state.update_data(join_name=msg.text.strip()[:60])
-    await state.set_state(GWState.join_bio)
-    await msg.answer("Send a short <b>Bio / Tagline</b> (or send <code>skip</code>):", parse_mode="HTML")
+    await _ask_join_bio(msg, state)
+
+
+@router.callback_query(StateFilter(GWState.join_bio), F.data == "gw:join_skipbio")
+async def cb_join_skipbio(cq: CallbackQuery, state: FSMContext) -> None:
+    await cq.answer()
+    await state.update_data(join_bio="")
+    await state.set_state(GWState.join_photo)
+    await safe_edit(
+        cq,
+        "🖼 Apni <b>Photo</b> bhejo, ya niche button dabao — <b>GC / Channel ka profile photo automatic banner ban jayega!</b>",
+        KB([B("🖼 Use GC Auto-Banner & Post", "gw:join_skipphoto", style="success")]),
+    )
 
 
 @router.message(StateFilter(GWState.join_bio), F.text, ~F.text.startswith("/"))
@@ -1018,9 +1306,9 @@ async def msg_join_bio(msg: Message, state: FSMContext) -> None:
     await state.update_data(join_bio="" if t.lower() == "skip" else t[:160])
     await state.set_state(GWState.join_photo)
     await msg.answer(
-        "Send your <b>Photo</b> for the voting card (or tap Skip):",
+        "🖼 Apni <b>Photo</b> bhejo, ya niche button dabao — <b>GC / Channel ka profile photo automatic banner ban jayega!</b>",
         parse_mode="HTML",
-        reply_markup=KB([B("⏭ Skip & Submit", "gw:join_skipphoto", style="success")]),
+        reply_markup=KB([B("🖼 Use GC Auto-Banner & Post", "gw:join_skipphoto", style="success")]),
     )
 
 
@@ -1031,6 +1319,17 @@ async def _finish_join(target: Message | CallbackQuery, state: FSMContext, photo
     if not gw or gw["status"] != "active":
         return
     u = target.from_user
+
+    # Re-verify live channel membership right before saving entry
+    req_chs = _collect_vote_channels(gw)
+    if req_chs:
+        missing, errors = await verify_membership_strict(target.bot, u.id, req_chs)
+        if errors or missing:
+            if isinstance(target, CallbackQuery):
+                return await _send_entry_join_prompt(target, target.bot, gw, missing or errors)
+            return await _send_entry_join_prompt(target, target.bot, gw, missing or errors)
+
+    auto_ap = bool(gw.get("auto_approve", 0))
     cand = db.add_candidate(
         gw["id"],
         name=data["join_name"],
@@ -1038,8 +1337,46 @@ async def _finish_join(target: Message | CallbackQuery, state: FSMContext, photo
         username=u.username or "",
         bio=data.get("join_bio", ""),
         photo_file_id=photo_fid,
-        status="pending",
+        status="approved" if auto_ap else "pending",
     )
+
+    if auto_ap:
+        sent = await publish_candidate_card(target.bot, gw, cand)
+        post_url = _post_link_for(gw.get("channel_id"), gw.get("channel_username") or "", sent.message_id if sent else None)
+        uname = _bot_uname()
+        kb_rows = []
+        if post_url:
+            kb_rows.append([B("👀 View My Card in Channel", url=post_url, style="success")])
+        if uname:
+            from urllib.parse import quote
+
+            share_text = quote(f"Vote for {cand['name']} in {gw['title']}!")
+            target_link = quote(f"https://t.me/{uname}?start=vote_{gw['code']}_{cand['id']}", safe="")
+            kb_rows.append([B("📤 Share Vote Link", url=f"https://t.me/share/url?url={target_link}&text={share_text}", style="primary")])
+        kb_rows.append([B("🏠 Main Menu", "home:main", style="primary")])
+        txt = (
+            f"🎉 <b>ENTRY ADDED LIVE!</b>\n{SEP}\n"
+            f"👤 <b>Name:</b> <b>{esc(cand['name'])}</b>\n"
+            f"🎁 <b>Giveaway:</b> {esc(gw['title'])}\n"
+            + ("📢 Aapka stylish voting card channel me post ho chuka hai! Apne friends ko share karke vote lo 🔥" if sent else "✅ Aapki entry approve ho gayi hai!")
+        )
+        if isinstance(target, CallbackQuery):
+            await safe_edit(target, txt, KB(*kb_rows))
+        else:
+            await target.answer(txt, parse_mode="HTML", reply_markup=KB(*kb_rows))
+        try:
+            await target.bot.send_message(
+                gw["owner_id"],
+                f"🆕 <b>New Entry Added Live!</b>\n"
+                f"🎁 {esc(gw['title'])}\n"
+                f"👤 <b>{esc(cand['name'])}</b> ({f'@{esc(u.username)}' if u.username else u.id})",
+                parse_mode="HTML",
+                reply_markup=KB([B("🗑 Remove Entry", f"gw:cdel:{gw['id']}:{cand['id']}", style="danger"), B("◇ Open Panel", f"gw:view:{gw['id']}", style="primary")]),
+            )
+        except Exception:
+            pass
+        return
+
     txt = f"✅ <b>Application Submitted!</b>\nYour entry for <b>{esc(gw['title'])}</b> is awaiting owner approval."
     if isinstance(target, CallbackQuery):
         await safe_edit(target, txt, KB([B("🏠 Main Menu", "home:main", style="primary")]))
@@ -1059,7 +1396,7 @@ async def _finish_join(target: Message | CallbackQuery, state: FSMContext, photo
 
 @router.callback_query(StateFilter(GWState.join_photo), F.data == "gw:join_skipphoto")
 async def cb_join_skipphoto(cq: CallbackQuery, state: FSMContext) -> None:
-    await cq.answer()
+    await cq.answer("⏳ Posting your card...")
     await _finish_join(cq, state, "")
 
 

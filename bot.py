@@ -57,7 +57,7 @@ class GuardMiddleware(BaseMiddleware):
         # Allow voting & anti-fake verification callbacks directly to their strict handlers
         if isinstance(event, CallbackQuery) and (
             cb_data in ("verify_global_join",)
-            or cb_data.startswith(("vt:", "cfv:", "vchk:"))
+            or cb_data.startswith(("vt:", "cfv:", "vchk:", "jchk:"))
         ):
             return await handler(event, data)
 
