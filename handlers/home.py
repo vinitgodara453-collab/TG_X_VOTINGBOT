@@ -8,7 +8,7 @@ from aiogram.types import CallbackQuery, FSInputFile, Message
 
 import db
 from config import BANNER_PATH
-from utils import B, KB, SEP, esc, fmt_dt, fmt_remaining, safe_edit, welcome_caption
+from utils import B, KB, SEP, esc, fmt_dt, fmt_remaining, safe_edit, sc, welcome_caption
 
 router = Router()
 _BOT_USERNAME: str = ""
@@ -27,19 +27,19 @@ def main_menu_kb(user_id: int) -> object:
     updates_url = str(db.get_setting("updates_url", "https://t.me/telegram") or "https://t.me/telegram")
     uname = get_bot_username()
     connect_btn = (
-        B("+ CONNECT ↗", "gw:connect", style="primary")
+        B(f"+ {sc('CONNECT')}", "gw:connect", style="primary")
         if not uname
-        else B("+ CONNECT ↗", url=f"https://t.me/{uname}?startchannel=true&admin=post_messages+edit_messages+delete_messages", style="primary")
+        else B(f"+ {sc('CONNECT')}", url=f"https://t.me/{uname}?startchannel=true&admin=post_messages+edit_messages+delete_messages", style="primary")
     )
     rows = [
-        [B("✦ CREATE GIVEAWAY", "gw:create", style="success"), connect_btn],
-        [B("◇ MY GIVEAWAYS", "gw:list:0", style="primary")],
-        [B("◇ PROFILE", "home:profile", style="primary"), B("ⓘ HELP", "home:help", style="primary")],
-        [B("◇ END GIVEAWAY", "gw:end_list", style="danger"), B("✦ UPDATES ↗", url=updates_url, style="primary")],
-        [B("💎 MEMBERSHIP", "mem:plans", style="success")],
+        [B(f"✦ {sc('CREATE GIVEAWAY')}", "gw:create", style="success"), connect_btn],
+        [B(f"◇ {sc('MY GIVEAWAYS')}", "gw:list:0", style="primary")],
+        [B(f"◈ {sc('PROFILE')}", "home:profile", style="primary"), B(f"ⓘ {sc('HELP')}", "home:help", style="primary")],
+        [B(f"◇ {sc('END GIVEAWAY')}", "gw:end_list", style="danger"), B(f"✦ {sc('UPDATES')}", url=updates_url, style="primary")],
+        [B(f"💎 {sc('MEMBERSHIP')}", "mem:plans", style="success")],
     ]
     if db.is_admin(user_id):
-        rows.append([B("⚙️ ADMIN PANEL", "adm:home", style="primary")])
+        rows.append([B(f"⚙️ {sc('ADMIN PANEL')}", "adm:home", style="primary")])
     return KB(*rows)
 
 

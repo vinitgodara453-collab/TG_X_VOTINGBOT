@@ -68,6 +68,17 @@ def parse_duration(raw: str) -> Optional[timedelta]:
     return None
 
 
+_SMALLCAPS_MAP = str.maketrans(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡxʏᴢᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡxʏᴢ",
+)
+
+
+def sc(text: str) -> str:
+    """Convert ASCII letters to clean Unicode Small Caps for styled buttons."""
+    return str(text or "").translate(_SMALLCAPS_MAP)
+
+
 def B(
     text: str,
     callback_data: Optional[str] = None,
