@@ -182,6 +182,76 @@ def generate_qr_png(data: str) -> Optional[bytes]:
         return None
 
 
+_CHANNEL_ID_CACHE: dict[str, int] = {}
+
+
+def progress_bar(done: int, total: int, width: int = 8) -> str:
+    """Return a clean Unicode progress bar like '▓▓▓▓░░░░'."""
+    if total <= 0:
+        return "▓" * width
+    filled = max(0, min(width, round((done / total) * width)))
+    return "▓" * filled + "░" * (width - filled)
+
+
+def parse_telegram_channel_ref(raw: str) -> Optional[Union[int, str]]:
+    """Safely parse @username, https://t.me/<username>, or numeric -100... chat ID."""
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    m_url = re.fullmatch(r"(?:https?://)?(?:t\.me|telegram\.me)/([A-Za-z][A-Za-z0-9_]{3,31})/?(?:\?.*)?", s, flags=re.IGNORECASE)
+    if m_url:
+        uname = m_url.group(1)
+        if uname.lower() in ("joinchat", "addlist", "share", "c", "s", "proxy"):
+            return None
+        return f"@{uname}"
+    m_user = re.fullmatch(r"@([A-Za-z][A-Za-z0-9_]{3,31})", s)
+    if m_user:
+        return f"@{m_user.group(1)}"
+    if re.fullmatch(r"-100\d{5,20}", s) or re.fullmatch(r"-\d{5,20}", s):
+        return int(s)
+    return None
+
+
+def safe_tme_url(url: str, username: str = "") -> str:
+    """Validate that a channel URL is strictly an https://t.me link."""
+    u = str(url or "").strip()
+    if u and re.fullmatch(r"https://t\.me/[A-Za-z0-9_+\-/=?&]+", u):
+        return u
+    un = str(username or "").strip().lstrip("@")
+    if un and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,31}", un):
+        return f"https://t.me/{un}"
+    return ""
+
+
+def _channel_dedupe_key(ch: dict[str, Any]) -> Optional[str]:
+    cid = ch.get("chat_id")
+    if cid is not None and str(cid).lstrip("-").isdigit():
+        return f"id:{int(cid)}"
+    uname = str(ch.get("username") or "").strip().lstrip("@").lower()
+    if not uname:
+        m = re.fullmatch(r"https?://t\.me/([A-Za-z][A-Za-z0-9_]{3,31})/?(?:\?.*)?", str(ch.get("url") or "").strip(), flags=re.IGNORECASE)
+        if m:
+            uname = m.group(1).lower()
+    if uname:
+        return f"un:{uname}"
+    return None
+
+
+def _channel_ref(ch: dict[str, Any]) -> Optional[Union[int, str]]:
+    cid = ch.get("chat_id")
+    if cid is not None and str(cid).lstrip("-").isdigit():
+        return int(cid)
+    uname = str(ch.get("username") or "").strip().lstrip("@")
+    if not uname:
+        parsed = parse_telegram_channel_ref(str(ch.get("url") or ""))
+        if isinstance(parsed, str) and parsed.startswith("@"):
+            uname = parsed[1:]
+    if uname:
+        cached = _CHANNEL_ID_CACHE.get(uname.lower())
+        return cached if cached is not None else f"@{uname}"
+    return None
+
+
 def _is_active_member(member: Any) -> bool:
     status = str(getattr(member, "status", "") or "").lower()
     if status in ("member", "administrator", "creator"):
@@ -195,19 +265,62 @@ async def check_force_join(bot, user_id: int, channels: list[dict[str, Any]]) ->
     """Return list of channels the user has NOT joined yet (global guard)."""
     if db.is_admin(user_id):
         return []
-    missing: list[dict[str, Any]] = []
-    for ch in channels:
-        chat_id = ch.get("chat_id")
-        if chat_id is None:
-            continue
-        try:
-            member = await bot.get_chat_member(chat_id, user_id)
-            if not _is_active_member(member):
-                missing.append(ch)
-        except Exception:
-            # Global menu guard skips lost-access channels; voting uses verify_membership_strict instead.
-            continue
+    _joined, missing, _errors = await verify_membership_detailed(bot, user_id, channels, fail_closed=False)
     return missing
+
+
+async def verify_membership_detailed(
+    bot,
+    user_id: int,
+    channels: list[dict[str, Any]],
+    *,
+    fail_closed: bool = True,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Verify live membership across numeric chat_ids and @username channels.
+    Returns (joined_channels, missing_channels, error_channels).
+    """
+    joined: list[dict[str, Any]] = []
+    missing: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    seen_ids: set[int] = set()
+    for ch in channels:
+        dkey = _channel_dedupe_key(ch)
+        if not dkey or dkey in seen_keys:
+            continue
+        ref = _channel_ref(ch)
+        if ref is None:
+            continue
+        seen_keys.add(dkey)
+        ch_copy = dict(ch)
+        try:
+            member = await bot.get_chat_member(ref, user_id)
+            if isinstance(ref, str) and ref.startswith("@"):
+                uname_low = ref[1:].lower()
+                if uname_low not in _CHANNEL_ID_CACHE:
+                    try:
+                        chat_obj = await bot.get_chat(ref)
+                        _CHANNEL_ID_CACHE[uname_low] = int(chat_obj.id)
+                        ch_copy["chat_id"] = int(chat_obj.id)
+                        if getattr(chat_obj, "title", None) and ch_copy.get("title") in ("", None):
+                            ch_copy["title"] = str(chat_obj.title)
+                    except Exception:
+                        pass
+            else:
+                ch_copy["chat_id"] = int(ref)
+            if ch_copy.get("chat_id") is not None:
+                cid_int = int(ch_copy["chat_id"])
+                if cid_int in seen_ids:
+                    continue
+                seen_ids.add(cid_int)
+            if _is_active_member(member):
+                joined.append(ch_copy)
+            else:
+                missing.append(ch_copy)
+        except Exception:
+            if fail_closed:
+                errors.append(ch_copy)
+    return joined, missing, errors
 
 
 async def verify_membership_strict(
@@ -215,26 +328,10 @@ async def verify_membership_strict(
     user_id: int,
     channels: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Strictly verify live membership for voting. Never fails open on API errors.
+    """Strictly verify live membership for voting/entry. Never fails open on API errors.
     Returns (missing_channels, error_channels).
     """
-    missing: list[dict[str, Any]] = []
-    errors: list[dict[str, Any]] = []
-    seen: set[int] = set()
-    for ch in channels:
-        chat_id = ch.get("chat_id")
-        if chat_id is None:
-            continue
-        cid = int(chat_id)
-        if cid in seen:
-            continue
-        seen.add(cid)
-        try:
-            member = await bot.get_chat_member(cid, user_id)
-            if not _is_active_member(member):
-                missing.append(ch)
-        except Exception:
-            errors.append(ch)
+    _joined, missing, errors = await verify_membership_detailed(bot, user_id, channels, fail_closed=True)
     return missing, errors
 
 

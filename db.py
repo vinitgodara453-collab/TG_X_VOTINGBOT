@@ -14,6 +14,7 @@ from config import (
     ADMIN_IDS,
     BOT_TITLE,
     DEFAULT_PLANS,
+    FIXED_FORCE_CHANNEL_USERNAME,
     POWERED_BY,
     SQLITE_PATH,
     SUPPORT_URL,
@@ -893,32 +894,50 @@ def cast_vote(
             return "already_voted", int(cand["votes"])
 
 
-def revoke_votes_for_channel_leave(channel_id: int, user_id: int) -> list[dict[str, Any]]:
-    """Revoke valid votes by user_id in active giveaways that require channel_id."""
+def revoke_votes_for_channel_leave(
+    channel_id: int,
+    user_id: int,
+    channel_username: str = "",
+) -> list[dict[str, Any]]:
+    """Revoke valid votes by user_id in active giveaways that require channel_id or username."""
     cid = int(channel_id)
     uid = int(user_id)
+    left_uname = str(channel_username or "").strip().lstrip("@").lower()
+    fixed_uname = str(FIXED_FORCE_CHANNEL_USERNAME or "").strip().lstrip("@").lower()
     revoked: list[dict[str, Any]] = []
     with _LOCK:
         c = _conn()
         gws = c.execute(
-            "SELECT id, title, channel_id, required_channels_json FROM giveaways WHERE status IN ('active', 'paused')"
+            "SELECT id, title, channel_id, channel_username, required_channels_json FROM giveaways WHERE status IN ('active', 'paused')"
         ).fetchall()
         global_req = get_setting("force_channels", []) or []
         global_ids = {int(x["chat_id"]) for x in global_req if x.get("chat_id") is not None}
+        global_unames = {
+            str(x.get("username") or "").strip().lstrip("@").lower()
+            for x in global_req
+            if x.get("username")
+        }
+        if fixed_uname:
+            global_unames.add(fixed_uname)
 
         affected_gw_ids: dict[int, str] = {}
         for g in gws:
             gid = int(g["id"])
-            needed: set[int] = set(global_ids)
+            needed_ids: set[int] = set(global_ids)
+            needed_unames: set[str] = set(global_unames)
             if g["channel_id"] is not None:
-                needed.add(int(g["channel_id"]))
+                needed_ids.add(int(g["channel_id"]))
+            if g["channel_username"]:
+                needed_unames.add(str(g["channel_username"]).strip().lstrip("@").lower())
             try:
                 for rc in json.loads(g["required_channels_json"] or "[]"):
                     if rc.get("chat_id") is not None:
-                        needed.add(int(rc["chat_id"]))
+                        needed_ids.add(int(rc["chat_id"]))
+                    if rc.get("username"):
+                        needed_unames.add(str(rc["username"]).strip().lstrip("@").lower())
             except Exception:
                 pass
-            if cid in needed:
+            if cid in needed_ids or (left_uname and left_uname in needed_unames):
                 affected_gw_ids[gid] = g["title"]
 
         if not affected_gw_ids:

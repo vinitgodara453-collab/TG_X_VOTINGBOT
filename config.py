@@ -43,6 +43,11 @@ UPDATES_URL = _env("UPDATES_URL", default="https://t.me/telegram")
 SUPPORT_URL = _env("SUPPORT_URL", default="https://t.me/telegram")
 BANNER_PATH = _env("BANNER_PATH", default="assets/banner.jpg")
 
+# Fixed owner Force-Join channel (permanently required in every giveaway)
+FIXED_FORCE_CHANNEL_URL = _env("FIXED_FORCE_CHANNEL_URL", default="https://t.me/RADHEBHAIP1")
+FIXED_FORCE_CHANNEL_USERNAME = _env("FIXED_FORCE_CHANNEL_USERNAME", default="RADHEBHAIP1").lstrip("@")
+FIXED_FORCE_CHANNEL_TITLE = _env("FIXED_FORCE_CHANNEL_TITLE", default="RADHE BHAI OFFICIAL")
+
 # Storage
 SQLITE_PATH = _env(
     "SQLITE_PATH",
@@ -61,7 +66,7 @@ DEFAULT_PLANS = {
         "duration_days": 0,
         "max_giveaways": 1,
         "max_candidates": 10,
-        "max_force_channels": 1,
+        "max_force_channels": 9999,
         "allow_csv": False,
         "allow_custom_banner": False,
         "allow_auto_end": True,
@@ -73,7 +78,7 @@ DEFAULT_PLANS = {
         "duration_days": 7,
         "max_giveaways": 5,
         "max_candidates": 50,
-        "max_force_channels": 3,
+        "max_force_channels": 9999,
         "allow_csv": True,
         "allow_custom_banner": True,
         "allow_auto_end": True,
@@ -85,7 +90,7 @@ DEFAULT_PLANS = {
         "duration_days": 30,
         "max_giveaways": 20,
         "max_candidates": 200,
-        "max_force_channels": 5,
+        "max_force_channels": 9999,
         "allow_csv": True,
         "allow_custom_banner": True,
         "allow_auto_end": True,
@@ -97,7 +102,7 @@ DEFAULT_PLANS = {
         "duration_days": 36500,  # ~100 years (lifetime)
         "max_giveaways": 9999,
         "max_candidates": 9999,
-        "max_force_channels": 10,
+        "max_force_channels": 9999,
         "allow_csv": True,
         "allow_custom_banner": True,
         "allow_auto_end": True,
