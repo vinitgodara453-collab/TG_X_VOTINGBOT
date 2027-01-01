@@ -2454,36 +2454,115 @@ async def cb_cast_vote(cq: CallbackQuery) -> None:
 
 @router.chat_member()
 async def on_member_update(event: ChatMemberUpdated) -> None:
-    """Automatically revoke a user's active giveaway vote if they leave or are kicked from the channel."""
+    """Automatically revoke a user's active giveaway vote if they leave or are kicked, and post channel alert."""
     if not bool(db.get_setting("auto_revoke_on_leave", True)):
         return
     new_m = event.new_chat_member
     if not new_m or not new_m.user or new_m.user.is_bot:
         return
+    old_m = getattr(event, "old_chat_member", None)
+    old_status = str(getattr(old_m, "status", "") or "").lower()
     status = str(getattr(new_m, "status", "") or "").lower()
     left = status in ("left", "kicked") or (status == "restricted" and not bool(getattr(new_m, "is_member", False)))
     if not left:
         return
+    # Skip duplicate leave events when user was already left/kicked
+    if old_status in ("left", "kicked"):
+        return
+
+    left_ch_uname = str(getattr(event.chat, "username", "") or "").lstrip("@")
+    left_ch_title = str(getattr(event.chat, "title", "") or (f"@{left_ch_uname}" if left_ch_uname else "Channel"))
+    left_ch_disp = f"{esc(left_ch_title)} (@{esc(left_ch_uname)})" if left_ch_uname else esc(left_ch_title)
+
     revoked = db.revoke_votes_for_channel_leave(
         event.chat.id,
         new_m.user.id,
-        channel_username=getattr(event.chat, "username", "") or "",
+        channel_username=left_ch_uname,
     )
     if not revoked:
         return
-    seen_gw: set[int] = set()
+
+    u = new_m.user
+    u_name = esc(getattr(u, "full_name", "") or "User")
+    u_uname = str(getattr(u, "username", "") or "").lstrip("@")
+    u_tag = f"@{esc(u_uname)} | " if u_uname else ""
+    user_line = f"<a href='tg://user?id={int(u.id)}'>{u_name}</a> ({u_tag}<code>{int(u.id)}</code>)"
+    log_in_channel = bool(db.get_setting("leave_alert_in_channel", True))
+    notified_owners: set[tuple[int, int]] = set()
+
     for r in revoked:
         gw = db.get_giveaway(r["gw_id"])
         cand = db.get_candidate(r["candidate_id"])
         if gw and cand:
             await refresh_candidate_card(event.bot, gw, cand, force=True)
-        seen_gw.add(r["gw_id"])
+
+        cand_name = esc(r.get("candidate_name") or f"#{r['candidate_id']}")
+        cand_uname = str(r.get("candidate_username") or "").lstrip("@")
+        cand_disp = f"<b>{cand_name}</b> (@{esc(cand_uname)})" if cand_uname else f"<b>{cand_name}</b>"
+        old_v = int(r.get("old_votes") or 0)
+        new_v = int(r.get("new_votes") or 0)
+
+        alert_text = (
+            f"🚨 <b>Vote Auto-Removed (Member Left)</b>\n{SEP}\n"
+            f"👤 <b>Left User:</b> {user_line}\n"
+            f"📢 <b>Left Channel:</b> {left_ch_disp}\n"
+            f"🎁 <b>Giveaway:</b> <b>{esc(r['gw_title'])}</b>\n"
+            f"🏅 <b>Participant:</b> {cand_disp}\n"
+            f"📉 <b>Votes Updated:</b> <code>{old_v}</code> → <code>{new_v}</code> (<b>-1</b>)\n"
+            f"{SEP}\n"
+            f"<i>Channel dubara join karke vote wapas diya ja sakta hai.</i>"
+        )
+
+        # Jump button to participant post when public channel username + post_message_id exist
+        ch_uname = str(r.get("channel_username") or "").lstrip("@")
+        post_mid = r.get("post_message_id")
+        kb = None
+        if ch_uname and post_mid and ch_uname.replace("_", "").isalnum():
+            try:
+                url = f"https://t.me/{ch_uname}/{int(post_mid)}"
+                kb = KB([B("📊 View Participant Post", url=url, style="primary")])
+            except Exception:
+                kb = None
+
+        # 1. Post directly in the giveaway channel so everyone sees who left & which participant lost 1 vote
+        target_ch = r.get("channel_id")
+        if log_in_channel and target_ch:
+            try:
+                await event.bot.send_message(
+                    int(target_ch),
+                    alert_text,
+                    parse_mode="HTML",
+                    reply_markup=kb,
+                    disable_web_page_preview=True,
+                )
+            except Exception:
+                pass
+
+        # 2. Also notify the giveaway owner directly (deduplicated per giveaway+candidate)
+        owner_id = int(r.get("owner_id") or 0)
+        key = (owner_id, int(r["candidate_id"]))
+        if owner_id and owner_id != int(u.id) and key not in notified_owners:
+            notified_owners.add(key)
+            try:
+                await event.bot.send_message(
+                    owner_id,
+                    alert_text,
+                    parse_mode="HTML",
+                    reply_markup=kb,
+                    disable_web_page_preview=True,
+                )
+            except Exception:
+                pass
+
+    # 3. Notify the voter who left
     try:
         titles = ", ".join(esc(r["gw_title"]) for r in revoked[:3])
+        cands = ", ".join(esc(r.get("candidate_name") or "") for r in revoked[:3] if r.get("candidate_name"))
+        cand_line = f" (<b>{cands}</b>)" if cands else ""
         await event.bot.send_message(
-            new_m.user.id,
+            int(u.id),
             f"⚠️ <b>Vote Removed</b>\n"
-            f"Aapne <b>{esc(event.chat.title or 'channel')}</b> leave kar diya hai, isliye <b>{titles}</b> me aapka vote remove kar diya gaya.\n"
+            f"Aapne <b>{left_ch_disp}</b> leave kar diya hai, isliye <b>{titles}</b>{cand_line} me aapka vote automatically remove kar diya gaya.\n"
             "Channel dubara join karke aap phir se vote kar sakte hain.",
             parse_mode="HTML",
         )

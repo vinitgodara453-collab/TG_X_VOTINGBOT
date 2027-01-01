@@ -908,7 +908,8 @@ def revoke_votes_for_channel_leave(
     with _LOCK:
         c = _conn()
         gws = c.execute(
-            "SELECT id, title, channel_id, channel_username, required_channels_json FROM giveaways WHERE status IN ('active', 'paused')"
+            "SELECT id, title, owner_id, channel_id, channel_title, channel_username, required_channels_json "
+            "FROM giveaways WHERE status IN ('active', 'paused')"
         ).fetchall()
         global_req = get_setting("force_channels", []) or []
         global_ids = {int(x["chat_id"]) for x in global_req if x.get("chat_id") is not None}
@@ -920,7 +921,7 @@ def revoke_votes_for_channel_leave(
         if fixed_uname:
             global_unames.add(fixed_uname)
 
-        affected_gw_ids: dict[int, str] = {}
+        affected_gws: dict[int, dict[str, Any]] = {}
         for g in gws:
             gid = int(g["id"])
             needed_ids: set[int] = set(global_ids)
@@ -938,36 +939,61 @@ def revoke_votes_for_channel_leave(
             except Exception:
                 pass
             if cid in needed_ids or (left_uname and left_uname in needed_unames):
-                affected_gw_ids[gid] = g["title"]
+                affected_gws[gid] = dict(g)
 
-        if not affected_gw_ids:
+        if not affected_gws:
             return []
 
         now_iso = utcnow_iso()
-        placeholders = ",".join("?" for _ in affected_gw_ids)
+        placeholders = ",".join("?" for _ in affected_gws)
         rows = c.execute(
             f"SELECT id, giveaway_id, candidate_id FROM votes "
             f"WHERE voter_id = ? AND status = 'valid' AND giveaway_id IN ({placeholders})",
-            [uid] + list(affected_gw_ids.keys()),
+            [uid] + list(affected_gws.keys()),
         ).fetchall()
         if not rows:
             return []
 
         for r in rows:
             vid, gid, cand_id = int(r["id"]), int(r["giveaway_id"]), int(r["candidate_id"])
-            c.execute(
-                "UPDATE votes SET status = 'revoked', revoked_at = ?, revoke_reason = 'left_channel' WHERE id = ?",
+            cur = c.execute(
+                "UPDATE votes SET status = 'revoked', revoked_at = ?, revoke_reason = 'left_channel' "
+                "WHERE id = ? AND status = 'valid'",
                 (now_iso, vid),
             )
+            if cur.rowcount == 0:
+                continue
+            cand_row = c.execute(
+                "SELECT name, username, votes, post_chat_id, post_message_id FROM candidates WHERE id = ?",
+                (cand_id,),
+            ).fetchone()
+            old_votes = int(cand_row["votes"]) if cand_row else 0
             c.execute(
                 "UPDATE candidates SET votes = MAX(0, votes - 1) WHERE id = ?",
                 (cand_id,),
             )
+            new_row = c.execute("SELECT votes FROM candidates WHERE id = ?", (cand_id,)).fetchone()
+            new_votes = int(new_row["votes"]) if new_row else max(0, old_votes - 1)
             c.execute(
                 "UPDATE users SET total_votes_cast = MAX(0, total_votes_cast - 1) WHERE user_id = ?",
                 (uid,),
             )
-            revoked.append({"gw_id": gid, "gw_title": affected_gw_ids[gid], "candidate_id": cand_id})
+            ginfo = affected_gws[gid]
+            revoked.append({
+                "gw_id": gid,
+                "gw_title": ginfo["title"],
+                "owner_id": int(ginfo["owner_id"]),
+                "channel_id": ginfo["channel_id"],
+                "channel_title": ginfo.get("channel_title") or "",
+                "channel_username": ginfo.get("channel_username") or "",
+                "candidate_id": cand_id,
+                "candidate_name": (cand_row["name"] if cand_row else f"#{cand_id}"),
+                "candidate_username": (cand_row["username"] if cand_row else ""),
+                "post_chat_id": (cand_row["post_chat_id"] if cand_row else None),
+                "post_message_id": (cand_row["post_message_id"] if cand_row else None),
+                "old_votes": old_votes,
+                "new_votes": new_votes,
+            })
         c.commit()
     return revoked
 
